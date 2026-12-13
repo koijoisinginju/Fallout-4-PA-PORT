@@ -4,6 +4,12 @@ An independent clean-room port of Fallout 4’s power armor to *Fallout: New Veg
 
 The project currently includes a working power armor frame.
 
+## Goodsprings
+
+| Enter | Run | Exit |
+| :---: | :---: | :---: |
+| <img src="https://raw.githubusercontent.com/koijoisinginju/Fallout-4-PA-PORT/3f982003f932036be9a103729a6fa635bd3a5c2c/enter.gif" width="240" alt="The Courier in a Vault 21 jumpsuit enters the armor in Goodsprings"> | <img src="https://raw.githubusercontent.com/koijoisinginju/Fallout-4-PA-PORT/3f982003f932036be9a103729a6fa635bd3a5c2c/run.gif" width="240" alt="Running in power armor through Goodsprings"> | <img src="https://raw.githubusercontent.com/koijoisinginju/Fallout-4-PA-PORT/3f982003f932036be9a103729a6fa635bd3a5c2c/exit.gif" width="240" alt="The Courier steps out of the armor"> |
+
 ## Getting started
 
 1. Install your own copies of *Fallout: New Vegas* and *Fallout 4*.
