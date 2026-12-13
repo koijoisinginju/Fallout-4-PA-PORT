@@ -1760,11 +1760,18 @@ fn step(
                 _ => k,
             };
             let move_speeds = effective_speeds(*speeds, toddler.as_deref().copied().unwrap_or_default());
-            let [x, y] = velocity(&intent, player.heading, move_speeds);
+            let power_frame_ground = c.grounded && seat.power_frame_worn && !seat.moved_away;
+            let lock_crouch = power_frame_ground && seat.power_frame_crouch
+                .is_some_and(|(sneaking, in_transition)| in_transition || sneaking != intent.sneak);
+            let normal_speeds = if power_frame_ground && !intent.walk && !intent.sneak {
+                // Match the paired Fallout 4 run's retargeted stride, before applying the
+                // existing gear, perks, and direction modifiers. Sprint keeps its own target.
+                MoveSpeeds { run: seat.power_frame_run_cap.map_or(move_speeds.run, |cap| move_speeds.run.min(cap)), ..move_speeds }
+            } else { move_speeds };
+            let [x, y] = velocity(&intent, player.heading, normal_speeds);
             let gait = if intent.walk { k } else { k * run_pace };
             let key = [x * gait, y * gait];
-            // Sprint: from the gait's velocity to a multiple of the run's, all of the paces
-            // above with it, by its eased share, walking or running (`crate::sprint`).
+            // Sprint eases from the ordinary gait to the configured, unmodified sprint target.
             let sprint = sprinting.0.as_deref().zip(sprinting.1.as_deref()).map_or((0.0, 1.0), |(s, t)| (s.sprint_share, t.speed));
             let key = if sprint.0 > 0.0 {
                 let [rx, ry] = velocity(&MoveIntent { walk: false, ..*intent }, player.heading, move_speeds);
@@ -1775,7 +1782,14 @@ fn step(
             };
             // On the ground the velocity speeds up and slows down (`crate::inertia`); in
             // the air the controller's own rules take the keys' velocity.
-            let [x, y] = if inertia.ground() && c.grounded { inertia.step(key, intent.walk && sprint.0 < crate::sprint::RUN_GAIT_FROM, dt) } else { key };
+            let [x, y] = if lock_crouch || (power_frame_ground && seat.power_frame_landing_hold) {
+                // The standing crouch clip has no horizontal root motion. Still run
+                // physics so world collisions and vertical motion stay live.
+                inertia.reset();
+                [0.; 2]
+            } else if inertia.ground() && c.grounded {
+                inertia.step(key, intent.walk && sprint.0 < crate::sprint::RUN_GAIT_FROM, dt)
+            } else { key };
             // An attack's clip carries the player (`Lunge`).
             if lunge.carrying && lunge.from.is_none() {
                 lunge.from = Some(c.feet);
@@ -1862,7 +1876,11 @@ fn step(
             let agility = stat_pace.as_deref().map_or(1.0, |p| p.1);
             c.params.jump_height = base.jump_height * t.crippled_leg_jump.powi(legs) * speed * agility;
         }
-        let s = p.world.move_character(c, CharacterInput { velocity: go, jump: intent.jump && i == 0, vertical: vz, view });
+        let landing_holds_jump = c.grounded && seat.power_frame_worn && !seat.moved_away
+            && seat.power_frame_landing_hold;
+        let s = p.world.move_character(c, CharacterInput {
+            velocity: go, jump: intent.jump && i == 0 && !landing_holds_jump, vertical: vz, view,
+        });
         if inertia.ground() {
             // A landing lands into the inertia, not the game's landing speed profile; a
             // hard one takes speed out of it (Landing weight).
@@ -1891,7 +1909,7 @@ fn step(
             f.note_player(c.id);
         }
         if let Some(height) = falls.as_deref_mut().and_then(|f| f.step(c.id, p.prev_feet[2], &s)) {
-            fell.write(crate::falls::Fell { actor: FormId::PLAYER_REF, height, feet: s.feet });
+            fell.write(crate::falls::Fell { actor: FormId::PLAYER_REF, height, feet: s.feet, power_frame_worn: seat.power_frame_worn && !seat.moved_away });
         }
         // Pushed and held by something: the actors walk round the player for a while.
         let want = pushed[0].hypot(pushed[1]);
@@ -1967,7 +1985,7 @@ fn move_npcs(
         let (f, from) = (b.ch.feet, b.prev_feet);
         b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), dt);
         if let Some(height) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s)) {
-            fell.write(crate::falls::Fell { actor: FormId(id), height, feet: s.feet });
+            fell.write(crate::falls::Fell { actor: FormId(id), height, feet: s.feet, power_frame_worn: false });
         }
     }
 }

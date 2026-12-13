@@ -2,7 +2,7 @@
 
 Covers `array_var` locals (arrays, maps, string maps), the `ar_*` functions and `foreach`.
 
-Filled for task G4 of the extender plan ([extender-core-tasks.md](../handoff/extender-core-tasks.md))
+Filled for task G4 of the extender plan ([extender-core-tasks.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/handoff/extender-core-tasks.md))
 from the GECK wiki export, as input to B1–B3 (array values in the VM). Everything the
 pages state is tagged `[documented: <page>]`; what they leave out is **open (to
 observe)**, to be settled by the GECK compile cases (tools/capture/ext-compile/) or

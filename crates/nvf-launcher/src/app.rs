@@ -1,6 +1,9 @@
 //! The launcher's window: Home (news), Settings, Mods and Game folder pages beside a bar
 //! that starts the game.
 
+#[path = "f4paport_prepare.rs"]
+mod t45_prepare;
+
 use crate::catalog::{self, Catalog, Kind, Row};
 use crate::catalog::rule_holds;
 use crate::launch::{self, Start};
@@ -31,6 +34,7 @@ enum Page {
     Settings,
     Mods,
     Game,
+    F4Pa,
     /// Co-op: what it is and Play Co-Op (the game's main menu, where co-op is turned on).
     Coop,
     /// Benchmark (#5085): runs the engine's benchmark and shows the newest result.
@@ -163,6 +167,49 @@ struct NewestSave {
     shot: Option<Arc<[u8]>>,
 }
 
+// Only the UI may consume a finished check and launch the requested child.
+// A status refresh never authorizes a later Play. No worker starts a process.
+enum PortIntent { Status, Game(Start), Benchmark }
+
+#[derive(Clone, PartialEq, Eq)]
+struct PortInput {
+    home: PathBuf,
+    data: PathBuf,
+    fo4: PathBuf,
+    selector: Vec<u8>,
+    exe: PathBuf,
+}
+
+impl PortInput {
+    fn verify(self, launch:bool) -> Result<String, String> {
+        use fnv_install::fo4_port as port;
+        let digest=port::installed_receipt(&self.home,&self.data)?;
+        // Do not run an unpaired EXE. The engine is the single authority for
+        // package bytes; it will never open a world on a receipt alone.
+        if launch { port::source_contract::activation::presenter_for(&self.home)?; }
+        Ok(digest)
+    }
+}
+
+struct PortCheck {
+    input: PortInput,
+    intent: PortIntent,
+    rx: Receiver<Result<String, String>>,
+}
+
+impl PortCheck {
+    fn poll(slot: &mut Option<Self>) -> Option<(PortInput, PortIntent, Result<String, String>)> {
+        use std::sync::mpsc::TryRecvError;
+        let result = match slot.as_ref()?.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("F4PAPORT check interrupted.".into()),
+        };
+        let pending = slot.take()?;
+        Some((pending.input, pending.intent, result))
+    }
+}
+
 pub struct App {
     page: Page,
     home: Option<EngineHome>,
@@ -182,6 +229,12 @@ pub struct App {
     edits: BTreeMap<String, String>,
     // Game folder.
     game_edit: String,
+    fo4_edit: String,
+    fo4_tools: t45_prepare::ToolPaths,
+    fo4_prepare: Option<t45_prepare::Job>,
+    fo4_finishing: Option<t45_prepare::Finishing>,
+    fo4_result: Option<(String, bool)>,
+    fo4_check: Option<PortCheck>,
     /// The start card's Custom… window, open while `Some`: the quest and film as typed there,
     /// put into the NVForever.ini card's start by its OK (#4288, #4313).
     start_custom: Option<crate::start::Fields>,
@@ -528,6 +581,12 @@ impl App {
             stored: BTreeMap::new(),
             edits: BTreeMap::new(),
             game_edit: String::new(),
+            fo4_edit: String::new(),
+            fo4_tools: t45_prepare::ToolPaths::default(),
+            fo4_prepare: None,
+            fo4_finishing: None,
+            fo4_result: None,
+            fo4_check: None,
             start_custom: None,
             mods: None,
             mods_dirty: false,
@@ -630,6 +689,7 @@ impl App {
             Ok("settings") => Page::Settings,
             Ok("mods") => Page::Mods,
             Ok("game") => Page::Game,
+            Ok("f4paport") => Page::F4Pa,
             Ok("coop") => Page::Coop,
             Ok("benchmark") => Page::Benchmark,
             Ok("update") => {
@@ -695,7 +755,7 @@ impl App {
         // Started by the updater (update::restart): say what changed.
         for a in std::env::args().skip(1) {
             match a.as_str() {
-                "--updated" | "--rolled-back" => {
+                "--updated" | "--rolled-back" if update::running_channel().is_ok() => {
                     // The version the swap wrote (an archive without a launcher leaves this one).
                     let installed = install_dir(app.game().as_ref()).ok().and_then(|d| update::read_manifest(&d)).map_or_else(|| version().to_string(), |m| m.version);
                     app.message = Some(if a == "--updated" {
@@ -707,8 +767,8 @@ impl App {
                 _ => {}
             }
         }
-        // Downloads of releases no newer than this one are done with.
-        if let Some(h) = &app.home {
+        // Do not manage stock updater cache entries in a paired fork install.
+        if let Some(h) = app.home.as_ref().filter(|_| update::running_channel().is_ok()) {
             let cache = h.cache();
             std::thread::spawn(move || {
                 for d in update::stale_staging(&cache, version()) {
@@ -731,6 +791,10 @@ impl App {
     }
 
     fn reload_ini(&mut self) {
+        // A previous success is not a receipt for a reloaded profile.
+        if self.fo4_result.as_ref().is_some_and(|(_, bad)| !*bad) {
+            self.fo4_result = None;
+        }
         self.ini_text = self.ini_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         self.stored = ini_pairs(&self.ini_text, "Settings").into_iter().collect();
         self.edits.clear();
@@ -743,6 +807,8 @@ impl App {
         self.rows = menu.rows;
         self.tab = on.and_then(|on| self.tabs.iter().position(|t| *t == on)).unwrap_or(0);
         self.game_edit = Config::from_ini(&self.ini_text).game_dir.map(|p| p.display().to_string()).unwrap_or_default();
+        self.fo4_edit = self.home.as_ref().and_then(|h| fnv_install::fo4_port::root(&h.root)).map(|p| p.display().to_string()).unwrap_or_default();
+        self.fo4_tools = self.home.as_ref().map(|h| t45_prepare::ToolPaths::load(&h.root)).unwrap_or_default();
         self.ini = IniForm::read(&self.ini_text);
         // None set: the box starts on Steam's usual folder when the game is there; it is
         // stored only by Save (#2938).
@@ -839,6 +905,13 @@ impl App {
             c.request_repaint();
         });
         self.next_rx = Some(rx);
+        self.news_state = NewsState::Loading;
+        // News is informational; never offer upstream binaries for an F4PAPORT install.
+        if update::running_channel().is_err() {
+            self.latest = None;
+            self.latest_rx = None;
+            return;
+        }
         let (tx, rx) = channel();
         let c = ctx.clone();
         std::thread::spawn(move || {
@@ -846,7 +919,6 @@ impl App {
             c.request_repaint();
         });
         self.latest_rx = Some(rx);
-        self.news_state = NewsState::Loading;
     }
 
     fn poll_news(&mut self) {
@@ -893,7 +965,7 @@ impl App {
     fn running(&mut self) -> bool {
         let game = self.game_running();
         let bench = self.poll_benchmark();
-        game || bench
+        game || bench || self.fo4_check.is_some()
     }
 
     fn game_running(&mut self) -> bool {
@@ -919,11 +991,90 @@ impl App {
         }
     }
 
+    fn port_input(&self) -> Result<PortInput, String> {
+        use fnv_install::fo4_port as port;
+        let h = self.home.as_ref().ok_or("No profile selected.")?;
+        if !port::enabled(&h.root) { return Err("F4PAPORT is off.".into()); }
+        let selector = port::source_contract::activation::stamp(&h.root)?
+            .ok_or("Prepare F4PAPORT in this profile before playing.")?;
+        let ini = std::fs::read_to_string(h.config_file()).map_err(|e| e.to_string())?;
+        let game = launch::game_from_ini(&ini).ok_or("Save the Fallout: New Vegas path first.")?;
+        if self.game().as_ref().map(|g| &g.data) != Some(&game.data) {
+            return Err("Game folder changed. Reload the profile and try again.".into());
+        }
+        Ok(PortInput {
+            home: h.root.clone(), data: game.data, selector,
+            fo4: port::root(&h.root).ok_or("Select the installed Fallout 4 folder.")?,
+            exe: launch::port_game().ok_or("Place the matching game EXE beside this launcher.")?,
+        })
+    }
+
+    fn port_busy(&self) -> bool {
+        self.fo4_check.is_some() || self.child.is_some() || self.bench.is_some()
+    }
+
+    fn check_port(&mut self, intent: PortIntent) {
+        if self.port_busy() || self.fo4_prepare.is_some() || self.fo4_finishing.is_some()
+            || matches!(self.upd, Upd::Installing | Upd::Closing) { return; }
+        let launch = !matches!(intent, PortIntent::Status);
+        let pending = self.port_input().and_then(|input| {
+            let work = input.clone();
+            let (tx, rx) = channel();
+            std::thread::Builder::new().name("verify-f4paport".into())
+                .spawn(move || { let _ = tx.send(work.verify(launch)); })
+                .map_err(|e| format!("Could not check F4PAPORT: {e}"))?;
+            Ok(PortCheck { input, intent, rx })
+        });
+        self.fo4_result = None;
+        match pending {
+            Ok(job) => self.fo4_check = Some(job),
+            Err(why) => {
+                if launch { self.page = Page::F4Pa; }
+                self.fo4_result = Some((why, true));
+            }
+        }
+    }
+
+    fn poll_port(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.fo4_check = None; // dropping the receiver cannot launch anything
+            return;
+        }
+        let Some((input, intent, checked)) = PortCheck::poll(&mut self.fo4_check) else {
+            if self.fo4_check.is_some() { ctx.request_repaint_after(Duration::from_millis(150)); }
+            return;
+        };
+        let result = checked.and_then(|digest| {
+            if self.port_busy() || self.fo4_prepare.is_some() || self.fo4_finishing.is_some()
+                || matches!(self.upd, Upd::Installing | Upd::Closing) || self.port_input()? != input
+                || !input.selector.ends_with(format!("manifest-sha256\t{digest}\n").as_bytes()) {
+                return Err("F4PAPORT settings or package changed. Check again.".into());
+            }
+            Ok(digest)
+        });
+        match result {
+            Err(why) => {
+                if !matches!(intent, PortIntent::Status) { self.page = Page::F4Pa; }
+                self.fo4_result = Some((why, true));
+            }
+            Ok(digest) => {
+                self.fo4_result = Some((format!("Installed: /2 · {}. Files checked at game start.", &digest[..12]), false));
+                match intent {
+                    PortIntent::Status => {}
+                    PortIntent::Game(start) => self.spawn_game(ctx, start, input.exe, Some(&digest)),
+                    PortIntent::Benchmark => self.spawn_benchmark(input.exe),
+                }
+            }
+        }
+    }
+
     /// The checks before the game or a benchmark starts, shared by Play and the Benchmark
     /// page's Run: no update being installed, the Mods page's lists stored, the Settings page's
     /// edits saved (a "My settings" benchmark reads them), a game folder known (else its page
     /// asks), the program found. The program, when the start may go ahead.
-    fn ready_to_start(&mut self, bench: bool) -> Option<PathBuf> {
+    fn ready_to_start(&mut self, intent: PortIntent) -> Option<PathBuf> {
+        if self.port_busy() { return None; }
+        let bench = matches!(intent, PortIntent::Benchmark);
         if matches!(self.upd, Upd::Installing | Upd::Closing) {
             let then = if bench { "run the benchmark" } else { "play" };
             self.message = Some((format!("The update is being installed: {then} once it is done."), true));
@@ -954,6 +1105,16 @@ impl App {
             self.message = Some((NEEDS_FOLDER_FIRST.into(), true));
             return None;
         }
+        use fnv_install::fo4_port as port;
+        if self.fo4_prepare.is_some() || self.fo4_finishing.is_some() {
+            self.page = Page::F4Pa;
+            self.message = Some(("Wait for Prepare to finish before starting the game.".into(), true));
+            return None;
+        }
+        if self.home.as_ref().is_some_and(|h| port::enabled(&h.root)) {
+            self.check_port(intent);
+            return None;
+        }
         let exe = self.exe.clone();
         if exe.is_none() {
             self.message = Some((format!("{} was not found beside the launcher: pick it on the Game folder page.", launch::GAME_EXE), true));
@@ -962,12 +1123,16 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, start: Start) {
-        if self.bench.is_some() {
+        let Some(exe) = self.ready_to_start(PortIntent::Game(start.clone())) else {
+            ctx.request_repaint();
             return;
-        }
-        let Some(exe) = self.ready_to_start(false) else { return };
+        };
+        self.spawn_game(ctx, start, exe, None);
+    }
+
+    fn spawn_game(&mut self, ctx: &egui::Context, start: Start, exe: PathBuf, expected: Option<&str>) {
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
-        match launch::spawn(&exe, &start, &layers) {
+        match launch::spawn(&exe, &start, &layers, self.home.as_ref().map(|h| h.root.as_path()), expected) {
             Ok(c) => {
                 self.child = Some(c);
                 self.message = Some((STARTING.into(), false));
@@ -991,7 +1156,7 @@ impl App {
         ui.heading("Co-op");
         ui.label(RichText::new(COOP_ABOUT).color(WEAK));
         ui.add_space(8.0);
-        let running = self.child.is_some() || self.bench.is_some();
+        let running = self.port_busy();
         ui.add_enabled_ui(self.exe.is_some() && !running, |ui| {
             if big_button(ui, "Play Co-Op", "the main menu: then host or join", true, 58.0).clicked() {
                 self.start_coop(ui.ctx());
@@ -1021,10 +1186,11 @@ impl App {
     /// the result. There is no Stop: closing the benchmark's window stops it, as stopping the
     /// driver would leave its scene process running.
     fn start_benchmark(&mut self) {
-        if self.bench.is_some() || self.child.is_some() {
-            return;
-        }
-        let Some(exe) = self.ready_to_start(true) else { return };
+        let Some(exe) = self.ready_to_start(PortIntent::Benchmark) else { return };
+        self.spawn_benchmark(exe);
+    }
+
+    fn spawn_benchmark(&mut self, exe: PathBuf) {
         let Some(home) = self.home.clone() else {
             self.message = Some(("No home folder (Documents) was found, so the benchmark has nowhere to put its result.".into(), true));
             return;
@@ -1135,7 +1301,7 @@ impl App {
         }
         let ttw = self.ttw_benchmark();
         let suites = crate::bench::suites(ttw);
-        let busy = self.child.is_some() || self.bench.is_some();
+        let busy = self.port_busy();
         ui.heading("Benchmark");
         ui.label(RichText::new(BENCH_ABOUT).color(WEAK));
         ui.add_space(8.0);
@@ -1145,7 +1311,7 @@ impl App {
             ui.label(bench_scenes_line(ttw));
             ui.add_space(6.0);
             ui.label(RichText::new("Settings").strong());
-            ui.add_enabled_ui(self.bench.is_none(), |ui| {
+            ui.add_enabled_ui(self.bench.is_none() && self.fo4_check.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut self.bench_mine, false, "Fixed look");
                     ui.add_enabled_ui(!self.bench_mine, |ui| {
@@ -1167,7 +1333,7 @@ impl App {
             ui.label(RichText::new(BENCH_TIME.replace("{n}", &minutes.to_string())).small().color(WEAK));
             ui.add_space(6.0);
             if reports_on(&self.ini_text) {
-                ui.add_enabled_ui(self.bench.is_none(), |ui| {
+                ui.add_enabled_ui(self.bench.is_none() && self.fo4_check.is_none(), |ui| {
                     ui.checkbox(&mut self.bench_upload, BENCH_UPLOAD);
                 });
                 ui.label(RichText::new(BENCH_UPLOAD_NOTE).small().color(WEAK));
@@ -1273,6 +1439,8 @@ impl eframe::App for App {
         };
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
         let ctx = &ui.ctx().clone();
+        self.poll_f4paport_prepare(ctx);
+        self.poll_port(ctx);
         self.poll_news();
         #[cfg(windows)]
         self.poll_ffx();
@@ -1311,6 +1479,13 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().id_salt("game-page").auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(w);
                     self.game_page(ui);
+                });
+            }
+            Page::F4Pa => {
+                let w = ui.available_width();
+                egui::ScrollArea::vertical().id_salt("f4paport-page").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(w);
+                    self.f4paport_page(ui);
                 });
             }
             Page::Coop => self.coop_page(ui),
@@ -1477,8 +1652,11 @@ impl App {
         egui::Panel::left("nav").exact_size(210.0).resizable(false).frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::same(12))).show(root, |ui| {
             egui::ScrollArea::vertical().id_salt("nav").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
-            for (page, name) in [(Page::Home, "HOME"), (Page::Settings, "SETTINGS"), (Page::Mods, "MODS"), (Page::Game, "GAME FOLDER"), (Page::Coop, "CO-OP"), (Page::Benchmark, "BENCHMARK")] {
+            for (page, name) in [(Page::Home, "HOME"), (Page::Settings, "SETTINGS"), (Page::Mods, "MODS"), (Page::Game, "GAME FOLDER"), (Page::F4Pa, "F4PAPORT"), (Page::Coop, "CO-OP"), (Page::Benchmark, "BENCHMARK")] {
                 if nav_button(ui, name, self.page == page).clicked() {
+                    if page == Page::F4Pa && self.page != page && !self.port_busy() {
+                        self.fo4_result = None;
+                    }
                     self.page = page;
                     self.message = None;
                     if page == Page::Mods {
@@ -1548,6 +1726,7 @@ impl App {
                             }
                         });
                         let (title, sub, start) = match &self.newest {
+                            _ if self.fo4_check.is_some() => ("Checking…".to_string(), "Verifying F4PAPORT".to_string(), None),
                             _ if running && self.bench.is_some() => ("Benchmarking…".to_string(), "the benchmark window is open".to_string(), None),
                             _ if running => ("Running…".to_string(), "the game is open".to_string(), None),
                             Some(s) => ("Continue".to_string(), format!("{} · {}", s.name, s.detail), Some(Start::Load(s.path.clone()))),
@@ -1639,7 +1818,7 @@ fn load_mod_rows(home: &EngineHome) -> Vec<ModRow> {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else { continue };
-            if name.starts_with('.') || crate::modlist::is_tool_dir(&name) {
+            if name.starts_with('.') || fnv_install::fo4_port::managed_mod_folder(&name) || crate::modlist::is_tool_dir(&name) {
                 continue;
             }
             found.push(name);
@@ -5013,7 +5192,7 @@ impl App {
                     continue;
                 }
                 let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else { continue };
-                if name.starts_with('.') || crate::modlist::is_tool_dir(&name) {
+                if name.starts_with('.') || fnv_install::fo4_port::managed_mod_folder(&name) || crate::modlist::is_tool_dir(&name) {
                     continue;
                 }
                 found.push(name);
@@ -5985,6 +6164,227 @@ impl App {
         found
     }
 
+    fn record_prepare(&mut self, result: Result<String, String>, cancelled: bool) {
+        let (message, bad, details) = match result {
+            Ok(detail) => ("Installed: /2. Files checked at game start.", false, detail),
+            Err(detail) if cancelled => ("Cancelled. Previous package unchanged.", false, detail),
+            Err(detail) => ("Preparation failed. See F4PAPORT-Prepare.log in your profile.", true, detail),
+        };
+        let logged = self.home.as_ref().is_some_and(|h| {
+            let path = h.root.join("F4PAPORT-Prepare.log");
+            fnv_install::guard_write(&path, launch::game_from_ini(&self.ini_text).as_ref()).is_ok()
+                && fnv_install::write_whole(&path, details.as_bytes()).is_ok()
+        });
+        let text = if bad && !logged { format!("Preparation failed: {details}") } else { message.into() };
+        self.fo4_result = Some((text, bad));
+    }
+
+    fn poll_f4paport_prepare(&mut self, ctx: &egui::Context) {
+        if let Some(task) = self.fo4_finishing.as_ref() {
+            let fnv = launch::game_from_ini(&self.ini_text).map(|g|g.data);
+            if task.poll(self.home.as_ref().map(|h|h.root.as_path()), fnv.as_deref()) {
+                let task = self.fo4_finishing.take().expect("checked install");
+                let cancelled = task.cancelled();
+                self.record_prepare(task.finish(), cancelled);
+            } else { ctx.request_repaint_after(Duration::from_millis(300)); }
+            return;
+        }
+        let Some(job) = self.fo4_prepare.as_mut() else { return };
+        match job.poll() {
+            Ok(None) => ctx.request_repaint_after(Duration::from_millis(300)),
+            Ok(Some(status)) => {
+                let log_path=job.log().to_path_buf();
+                let log = log_path.display();
+                let result = if job.is_source_preflight() {
+                    let job = self.fo4_prepare.take().expect("checked Prepare");
+                    if job.cancelled || !status.success() {
+                        self.record_prepare(Err(job.progress().unwrap_or_else(||status.to_string())), job.cancelled);
+                    } else {
+                        let home = self.home.as_ref().map(|h|h.root.clone());
+                        let data = launch::game_from_ini(&self.ini_text).map(|g|g.data);
+                        match t45_prepare::Finishing::begin(job, home, data) {
+                            Ok(task) => { self.fo4_finishing = Some(task); ctx.request_repaint(); }
+                            Err(e) => self.record_prepare(Err(e), false),
+                        }
+                    }
+                    return;
+                } else if status.success() && !job.cancelled {
+                    use fnv_install::fo4_port as port;
+                    let prepared = self.home.as_ref().ok_or_else(|| "No profile selected.".to_owned())
+                        .and_then(|home| port::active(&home.root))
+                        .and_then(|package| package.ok_or_else(|| "F4PAPORT was disabled during Prepare.".to_owned()))
+                        .and_then(|(_, package)| Ok((port::verified_build_id(&package)?, package)));
+                    match prepared {
+                        Ok((id, package)) => (format!("F4PAPORT ready: {id}\n{}\nLog: {log}", package.display()), false),
+                        Err(e) => (format!("Prepare did not produce a usable package: {e}\nLog: {log}"), true),
+                    }
+                } else if job.cancelled {
+                    (format!("F4PAPORT preparation cancelled. Play will not load an older build.\nLog: {log}"), false)
+                } else {
+                    (format!("F4PAPORT preparation failed: {}\nLog: {log}", job.progress().unwrap_or_else(|| status.to_string())), true)
+                };
+                self.fo4_prepare = None;
+                self.message = Some(result);
+            }
+            Err(e) => {
+                self.message = Some((format!("Could not monitor Prepare F4PAPORT: {e}"), true));
+            }
+        }
+    }
+
+    fn f4paport_page(&mut self, ui: &mut egui::Ui) {
+        use fnv_install::fo4_port as port;
+
+        ui.heading("F4PAPORT");
+        if !cfg!(windows) {
+            ui.label("Preparing this port is supported on Windows only.");
+            return;
+        }
+        // Restore from disk on opening this tab, not from a previous session's log.
+        if self.fo4_result.is_none() && self.home.as_ref().is_some_and(|h| port::enabled(&h.root)) {
+            self.check_port(PortIntent::Status);
+        }
+        if self.fo4_check.is_some() { ui.ctx().request_repaint_after(Duration::from_millis(150)); }
+        let Some(h) = &self.home else {
+            ui.label("No NVForever profile is available.");
+            return;
+        };
+        ui.label("Optional. Prepare builds the resources from your installed games. It does not compile NVForever.");
+        let preparing = self.fo4_prepare.is_some() || self.fo4_finishing.is_some();
+        let game_running = self.port_busy();
+        let editable = !preparing && !game_running;
+        let mut enabled = port::enabled(&h.root);
+        if ui.add_enabled(editable, egui::Checkbox::new(&mut enabled, "Enable F4PAPORT")).changed() {
+            self.fo4_result = None;
+            self.message = port::set_enabled(&h.root, enabled).err()
+                .map(|e| (format!("Could not save the F4PAPORT setting: {e}"), true));
+        }
+        if !port::enabled(&h.root) {
+            self.fo4_result = None;
+            ui.label("F4PAPORT is off. Play does not require Fallout 4 or a prepared package.");
+        }
+        let source_only=!port::LEGACY_APPROVED_SCENE_SUPPORTED || port::source_contract::has_selection(&h.root);
+        ui.add_space(8.0);
+        ui.label("Fallout 4 installation (the folder containing Data)");
+        let mut save = false;
+        ui.add_enabled_ui(editable, |ui| {
+            ui.add_sized([ui.available_width(), 24.0], egui::TextEdit::singleline(&mut self.fo4_edit));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = pick_folder("Your Fallout 4 installation") {
+                        self.fo4_edit = path.display().to_string();
+                        save = true;
+                    }
+                }
+                save |= ui.button("Save path").clicked();
+            });
+        });
+        if save {
+            self.fo4_result = None;
+            let edit = self.fo4_edit.trim();
+            let saved = if edit.is_empty() { Ok(()) } else { port::validate_install(Path::new(edit)).map(|_| ()) }
+                .and_then(|()| port::save(&h.root, edit).map_err(|e| e.to_string()));
+            self.message = Some(match saved {
+                Ok(()) => ("Fallout 4 path saved to this profile.".into(), false),
+                Err(e) => (format!("Fallout 4 path not saved: {e}"), true),
+            });
+        }
+        ui.add_space(8.0);
+        if source_only {
+            if ui.add_enabled(editable && port::enabled(&h.root), egui::Button::new("Prepare F4PAPORT")).clicked() {
+                self.message = None;
+                self.fo4_result = None;
+                match launch::game_from_ini(&self.ini_text)
+                    .ok_or_else(|| "Save a valid Fallout: New Vegas Data path first.".to_owned())
+                    .and_then(|game|t45_prepare::Job::start_source_preflight(
+                        &h.root, &game.data, Path::new(self.fo4_edit.trim()), &self.fo4_tools)) {
+                    Ok(job) => { self.fo4_prepare = Some(job); ui.ctx().request_repaint(); }
+                    Err(e) => self.fo4_result = Some((e,true)),
+                }
+            }
+            if let Some(job) = self.fo4_prepare.as_mut() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(job.phase());
+                    if ui.add_enabled(!job.cancelled, egui::Button::new("Cancel")).clicked() {
+                        if let Err(e) = job.cancel() { self.fo4_result = Some((e,true)); }
+                    }
+                });
+            } else if let Some(task) = &self.fo4_finishing {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(if task.cancelled() { "Cancelling…" } else { "Verifying and installing…" });
+                    if ui.add_enabled(!task.cancelled(), egui::Button::new("Cancel")).clicked() { task.cancel(); }
+                });
+            }
+            if self.fo4_check.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(if self.fo4_check.as_ref().is_some_and(|c|matches!(&c.intent,PortIntent::Status)) {
+                        "Reading installation receipt…"
+                    } else { "Starting game…" });
+                });
+            } else if let Some((text,bad)) = &self.fo4_result {
+                ui.label(RichText::new(text.as_str()).color(if *bad { BAD } else { GOOD }));
+            }
+            ui.add_space(8.0);
+        }
+        ui.label("Preparation tools: leave paths blank to auto-detect installed copies.");
+        ui.add_enabled_ui(editable, |ui| {
+            f4pa_tool_field(ui, "Python 3.12 (64-bit, with Pillow)", "python.exe", &mut self.fo4_tools.python);
+            f4pa_tool_field(ui, "Blender (64-bit)", "blender.exe", &mut self.fo4_tools.blender);
+            if ui.button("Save tool paths").clicked() {
+                self.message = Some(match self.fo4_tools.save(&h.root) {
+                    Ok(()) => ("Tool paths saved to this profile.".into(), false),
+                    Err(e) => (e, true),
+                });
+            }
+        });
+        ui.add_space(8.0);
+        if source_only { return; }
+        ui.label(format!("Package location: {}", port::local_package(&h.root).display()));
+        if let Some(job) = self.fo4_prepare.as_mut() {
+            ui.spinner();
+            ui.label(job.progress().unwrap_or_else(|| "Preparing approved F4PAPORT v2…".into()));
+            if ui.add_enabled(!job.cancelled, egui::Button::new("Cancel Prepare")).clicked() {
+                if let Err(e) = job.cancel() {
+                    self.message = Some((e, true));
+                }
+            }
+        } else if port::enabled(&h.root) {
+            let persisted = port::root(&h.root);
+            if let Some(root) = persisted.as_ref().filter(|p| p.as_path() == Path::new(self.fo4_edit.trim())) {
+                match port::check_port(&h.root, root) {
+                    Ok(package) => {
+                        if let Ok(id) = port::build_id(&package) {
+                            ui.label(RichText::new(format!("Ready: {id}")).color(GOOD));
+                        }
+                    }
+                    Err(e) => { ui.label(RichText::new(e).color(BAD)); }
+                }
+                if ui.add_enabled(editable, egui::Button::new("Legacy QA: Prepare from approved .blend")).clicked() {
+                let approved_scene=rfd::FileDialog::new().set_title("Select the exact approved F4PAPORT .blend").add_filter("Blender scene", &["blend"]).pick_file();
+                if let Some(approved_scene)=approved_scene {
+                    self.message = match launch::game_from_ini(&self.ini_text)
+                        .ok_or_else(|| "Save a valid Fallout: New Vegas path on the Game Folder page first.".to_owned())
+                        .and_then(|game| t45_prepare::Job::start(&h.root, &game.data, root, &self.fo4_tools, &approved_scene))
+                    {
+                        Ok(job) => {
+                            self.fo4_prepare = Some(job);
+                            ui.ctx().request_repaint();
+                            Some(("Preparing local F4PAPORT v2 from the approved scene and installed games…".into(), false))
+                        }
+                        Err(e) => Some((e, true)),
+                    };
+                    }
+            }
+            } else {
+                ui.label("Save the Fallout 4 path shown above before preparing.");
+            }
+        }
+    }
+
+
     fn game_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Game folder");
         ui.label(RichText::new("Your Fallout: New Vegas folder, the one holding Data. NVForever only reads it.").small().color(WEAK));
@@ -5994,9 +6394,15 @@ impl App {
             ui.horizontal(|ui| {
                 let reserve = if cfg!(windows) { 190.0 } else { 360.0 };
                 ui.add(egui::TextEdit::singleline(&mut self.game_edit).desired_width(ui.available_width() - reserve));
-                if cfg!(windows) && ui.button("Browse…").clicked() {
+                let can_save=!self.port_busy() && self.fo4_prepare.is_none() && self.fo4_finishing.is_none();
+                if cfg!(windows) && ui.add_enabled(can_save, egui::Button::new("Browse…")).clicked() {
                     if let Some(d) = pick_folder("Your Fallout: New Vegas folder") {
                         self.game_edit = d.display().to_string();
+                        if GameInstall::open(&d).is_ok_and(|g|g.missing_files().is_empty()) {
+                            self.save_game_folder();
+                        } else {
+                            self.message=Some(("Incomplete game folder. Saved path unchanged.".into(),true));
+                        }
                     }
                 }
                 if !cfg!(windows) && ui.button("Find game folder").clicked() {
@@ -6018,7 +6424,7 @@ impl App {
                         }
                     }
                 }
-                if ui.button(RichText::new("Save").strong()).clicked() {
+                if ui.add_enabled(can_save, egui::Button::new(RichText::new("Save").strong())).clicked() {
                     self.save_game_folder();
                 }
             });
@@ -6110,6 +6516,7 @@ impl App {
         let ok = r.is_ok();
         self.after_write(r, Some("Game folder saved."));
         if ok {
+            self.fo4_result=None;
             self.ini = pending;
         }
     }
@@ -6223,7 +6630,7 @@ impl App {
 
     /// The update dialog: what is new, Update now / Later, then the progress.
     fn update_window(&mut self, ctx: &egui::Context, running: bool) {
-        if !self.upd_open {
+        if !self.upd_open || update::running_channel().is_err() {
             return;
         }
         let Some(l) = self.latest.clone() else { return };
@@ -6331,6 +6738,24 @@ impl App {
             if matches!(self.upd, Upd::Failed(_)) {
                 self.upd = Upd::Idle;
             }
+        }
+    }
+}
+
+fn f4pa_tool_field(ui: &mut egui::Ui, label: &str, executable: &str, value: &mut String) {
+    ui.label(label);
+    ui.add_sized(
+        [ui.available_width(), 24.0],
+        egui::TextEdit::singleline(value).hint_text(format!("Auto-detect {executable}")),
+    );
+    #[cfg(windows)]
+    if ui.button(format!("Browse for {executable}...")).clicked() {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Select {executable}"))
+            .add_filter("Executable", &["exe"])
+            .pick_file()
+        {
+            *value = path.display().to_string();
         }
     }
 }
@@ -6550,6 +6975,25 @@ mod tests {
         assert_eq!(part_text(1.0 / 3.0), "0.333");
         assert_eq!(part_text(1.2), "1.00");
         assert_eq!(part_text(0.25), "0.25");
+    }
+
+    #[test]
+    fn check_is_polled_without_waiting_and_consumed_only_once() {
+        let (tx, rx) = channel();
+        let input = PortInput { home: "home".into(), data: "nv".into(), fo4: "fo4".into(),
+            selector: vec![1], exe: "game".into() };
+        let mut slot = Some(PortCheck { input: input.clone(), intent: PortIntent::Game(Start::MainMenu), rx });
+        assert!(PortCheck::poll(&mut slot).is_none() && slot.is_some());
+        tx.send(Ok("digest".into())).unwrap();
+        let (got, intent, ok) = PortCheck::poll(&mut slot).unwrap();
+        assert!(got == input && matches!(intent, PortIntent::Game(Start::MainMenu)));
+        assert_eq!(ok.unwrap(), "digest");
+        assert!(PortCheck::poll(&mut slot).is_none() && slot.is_none());
+        let (tx, rx) = channel();
+        let mut slot = Some(PortCheck { input, intent: PortIntent::Status, rx });
+        drop(tx);
+        assert!(matches!(PortCheck::poll(&mut slot), Some((_, PortIntent::Status, Err(_)))));
+        assert!(slot.is_none());
     }
 
     /// The launcher's controls drawn with no window (egui headless), the pointer driven by

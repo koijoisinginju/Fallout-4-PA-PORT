@@ -109,6 +109,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             Ok(Vec::new())
         }
         // ToggleFootIK: the engine switches the feet's placing as the settings page does.
+        "f4painvisframe" => {
+            g.toggles.asked.push(crate::functions::toggles::Toggle::F4paFrame);
+            Ok(Vec::new())
+        }
         "con_tfik" => {
             g.toggles.asked.push(crate::functions::toggles::Toggle::FootIk);
             Ok(Vec::new())

@@ -288,7 +288,7 @@ fn keys_of<'a>(last: &HashMap<Playing, f32>, seen: &mut Vec<(Playing, f32)>, pla
 
 /// What is underfoot at `feet` (game space): the footstep family, stairs, and a name for
 /// the report.
-fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, feet: [f32; 3], exclude: Vec<Key>) -> (&'static str, bool) {
+pub(crate) fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, feet: [f32; 3], exclude: Vec<Key>) -> (&'static str, bool) {
     // Wading: the feet under a water surface.
     if phys.world.water_surface_for(feet).is_some_and(|w| w > feet[2] + WADE_DEPTH) {
         return ("Water", false);
@@ -360,6 +360,44 @@ fn play_key(out: &mut MessageWriter<PlaySound>, actor: Option<&mut MessageWriter
 }
 
 #[allow(clippy::too_many_arguments)]
+fn play_foot(
+    s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>,
+    mut actor: Option<&mut MessageWriter<ActorSound>>, phys: &mut Option<ResMut<PhysState>>,
+    d: &PlayWorld, world: u32, who: Who, side: Side, gait: fnv_actor::anim_sounds::Gait,
+    at: Option<[f32; 3]>, feet: [f32; 3], exclude: Vec<Key>,
+    armour: Option<ArmourStep>, swimming: bool, source: FormId,
+) {
+    if !s.step_due(who, FOOT) {
+        return;
+    }
+    let (family, stairs) = match (swimming, phys.as_deref_mut()) {
+        (true, _) => ("Water", false),
+        (false, Some(p)) => ground(s, p, d, world, feet, exclude),
+        (false, None) => ("Dirt", false),
+    };
+    let Some(sound) = footstep_candidates(family, stairs, gait, side).iter().find_map(|n| s.by_edid.get(&n.to_ascii_lowercase()).copied()) else {
+        s.counts.unknown_keys += 1;
+        return;
+    };
+    match who {
+        Who::Player(_) => s.counts.footsteps_player += 1,
+        Who::Actor(_) => s.counts.footsteps_actors += 1,
+    }
+    *s.counts.grounds.entry(family).or_default() += 1;
+    debug!("anim sounds: {:?} footstep {family}{} {:?} {side:?}", who, if stairs { " stairs" } else { "" }, gait);
+    play_key(out, actor.as_deref_mut(), sound, at);
+    s.told.push((sound, source));
+    // Armour's footfall, beside the ground's step (#2541).
+    if let Some(step) = armour.filter(|_| !swimming) {
+        if let Some(sound) = s.sound(step.record(side)) {
+            s.counts.armour_steps += 1;
+            play_key(out, actor, sound, at);
+            s.told.push((sound, source));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sound_heard(
     s: &mut AnimSounds,
     out: &mut MessageWriter<PlaySound>,
@@ -387,37 +425,8 @@ fn sound_heard(
                 play_key(out, actor, sound, at);
             }
         }
-        KeySound::Foot(side) => {
-            if !s.step_due(h.who, FOOT) {
-                return;
-            }
-            let gait = clip_gait(&h.clip.text_keys, &h.clip.name);
-            let (family, stairs) = match (swimming, phys.as_deref_mut()) {
-                (true, _) => ("Water", false),
-                (false, Some(p)) => ground(s, p, d, world, feet, exclude),
-                (false, None) => ("Dirt", false),
-            };
-            let Some(sound) = footstep_candidates(family, stairs, gait, side).iter().find_map(|n| s.by_edid.get(&n.to_ascii_lowercase()).copied()) else {
-                s.counts.unknown_keys += 1;
-                return;
-            };
-            match h.who {
-                Who::Player(_) => s.counts.footsteps_player += 1,
-                Who::Actor(_) => s.counts.footsteps_actors += 1,
-            }
-            *s.counts.grounds.entry(family).or_default() += 1;
-            debug!("anim sounds: {:?} footstep {family}{} {:?} {side:?}", h.who, if stairs { " stairs" } else { "" }, gait);
-            play_key(out, actor.as_deref_mut(), sound, at);
-            s.told.push((sound, source));
-            // Armour's footfall, beside the ground's step (#2541).
-            if let Some(step) = armour.filter(|_| !swimming) {
-                if let Some(sound) = s.sound(step.record(side)) {
-                    s.counts.armour_steps += 1;
-                    play_key(out, actor, sound, at);
-                    s.told.push((sound, source));
-                }
-            }
-        }
+        KeySound::Foot(side) => play_foot(s, out, actor.as_deref_mut(), phys, d, world, h.who, side,
+            clip_gait(&h.clip.text_keys, &h.clip.name), at, feet, exclude, armour, swimming, source),
         KeySound::Foley { armor, gait } => {
             let Some(f) = foley_for(foley, armor, gait) else { return };
             if !s.step_due(h.who, RUSTLE) {
@@ -450,12 +459,32 @@ fn player_keys(
     location: Res<Location>,
     mut out: MessageWriter<PlaySound>,
     mut seen: Local<Vec<(Playing, f32)>>,
+    mut paired_cursor: Local<bevy::ecs::message::MessageCursor<crate::fo4_port::Cue>>,
+    (f4pa, cues, mut fo4_audio): (
+        Option<Res<crate::furniture::PlayerUse>>, Option<Res<crate::fo4_port::TransitionSounds>>,
+        Option<ResMut<Messages<crate::fo4_port::Cue>>>,
+    ),
 ) {
     let (Some(sfx), Some(body), Some(player)) = (sfx, body, player) else { return };
     let s = &mut *s;
     build(s, &sfx);
     s.now = time.elapsed_secs();
-    jumps_and_landings(s, &mut out, &mut phys, &d, location.world, &player);
+    use crate::fo4_port::Cue;
+    let worn_f4pa = f4pa.as_deref().is_some_and(|p| p.t45_worn()) && crate::t45_wear::ready();
+    let paired_landing = worn_f4pa && cues.as_deref().is_some_and(|s| s.has(Cue::Land) && s.has(Cue::HardLand));
+    let paired_steps = worn_f4pa && cues.as_deref().is_some_and(|s| s.paired_steps_ready());
+    let mut fallback = Vec::new();
+    if let Some(events) = fo4_audio.as_deref() {
+        for cue in paired_cursor.read(events) {
+            if worn_f4pa && !paired_steps {
+                fallback.extend(cue.foot());
+            }
+        }
+    }
+    let fo4_jump = if worn_f4pa && cues.as_deref().is_some_and(|s| s.has(Cue::Jump)) {
+        fo4_audio.as_deref_mut()
+    } else { None };
+    jumps_and_landings(s, &mut out, &mut phys, &d, location.world, &player, paired_landing, fo4_jump);
     let Some((a, first, worn)) = body.heard() else { return };
     let foley = match s.worn.get(worn) {
         Some(f) => f.clone(),
@@ -482,10 +511,16 @@ fn player_keys(
     let swimming = phys.as_deref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming);
     let exclude: Vec<Key> = phys.as_deref().and_then(|p| p.player.as_ref()).map(|c| c.key()).into_iter().collect();
     let mut stepped = HashSet::new();
+    for (side, gait) in fallback {
+        if stepped.insert(side) {
+            play_foot(s, &mut out, None, &mut phys, &d, location.world, who, side, gait,
+                      None, player.feet, exclude.clone(), foley.1, swimming, FormId::PLAYER_REF);
+        }
+    }
     for (clip, key) in heard {
         // One footfall a side a frame, whatever the clips.
         if let KeySound::Foot(side) = key {
-            if !stepped.insert(side) {
+            if paired_steps || !stepped.insert(side) {
                 continue;
             }
         }
@@ -824,7 +859,7 @@ fn creature_hits(
 
 /// The player leaving the ground going up (a jump) or coming down after a while in the
 /// air (a landing): the ground's `FST…Jump` / `FST…Land` sound, at the listener.
-fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, phys: &mut Option<ResMut<PhysState>>, d: &PlayWorld, world: u32, player: &Player) {
+fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, phys: &mut Option<ResMut<PhysState>>, d: &PlayWorld, world: u32, player: &Player, paired_landing: bool, fo4_jump: Option<&mut Messages<crate::fo4_port::Cue>>) {
     let Some(p) = phys.as_deref_mut() else { return };
     let Some((grounded, vz, air, swimming, key)) = p.player.as_ref().map(|c| (c.grounded, c.vertical_speed, c.air_time, c.swimming, c.key())) else { return };
     let was = s.air.replace((grounded, air));
@@ -836,8 +871,15 @@ fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, ph
     } else {
         return;
     };
-    if swimming {
+    if swimming || (landing && paired_landing) {
         return;
+    }
+    if !landing {
+        if let Some(sound) = fo4_jump {
+            sound.write(crate::fo4_port::Cue::Jump);
+            s.counts.jumps += 1;
+            return;
+        }
     }
     let Some(family) = jump_sound(s, out, None, p, d, world, player.feet, vec![key], landing, None) else { return };
     if landing {

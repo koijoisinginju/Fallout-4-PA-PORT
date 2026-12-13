@@ -167,6 +167,8 @@ const PLAYER: ActorId = u64::MAX;
 pub struct WeaponAnim {
     /// Set by the body: the weapon is drawn and in hand.
     pub ready: bool,
+    /// The worn T45 presentation exposes the built-in bare Fists only.
+    pub t45_bare_fists_only: bool,
     /// Set by combat: the weapon's attack and reload animation names (`AttackRight`,
     /// `ReloadL`), for the body's clip choice.
     pub attack: Option<String>,
@@ -582,6 +584,19 @@ pub const WATER_SURFACE_EXPLOSION: &str = r"Effects\WaterSurfaceExplosion01.NIF"
 /// owner asked for bullets that are not invisible, 2026-10-10; the game draws a
 /// projectile at its tracer chance, documented: GECK wiki Projectile].
 pub const DRAW_EVERY_PROJECTILE: bool = true;
+
+/// Optional F4PA replacement sounds. Unavailable banks leave vanilla sound intact.
+#[derive(Resource, Default)]
+pub struct F4paCombatAudio {
+    pub fists_handling: bool,
+    pub fists_impact: bool,
+}
+
+/// A physical contact from the player's armored fists, not a damage event.
+#[derive(Message, Clone, Copy)]
+pub struct F4paFistsImpact {
+    pub flesh: bool,
+}
 
 /// An actor was hit (and maybe died) by combat.
 #[derive(Message, Clone, Copy, Debug)]
@@ -1738,6 +1753,12 @@ impl Combat {
         (speed > 0.0).then_some((speed, gravity))
     }
 
+    /// Read-only timeline for the paired visual punch. It never applies damage.
+    pub fn t45_fists_swing(&self) -> Option<(&str, f32, f32, f32)> {
+        if !self.melee || self.fists.is_none() || self.weapon != self.fists { return None; }
+        self.swings.swing.as_ref().map(|s| (s.stem.as_str(), s.t, s.timing.hit, s.timing.len))
+    }
+
     /// The Fists (WEAP `Fists`), the unarmed weapon.
     pub fn fists_id(&self) -> Option<FormId> {
         self.fists
@@ -2135,6 +2156,8 @@ impl Plugin for CombatPlugin {
         );
         projectile_launch_probe::install(app);
         app.init_resource::<WeaponAnim>()
+            .init_resource::<F4paCombatAudio>()
+            .add_message::<F4paFistsImpact>()
             .init_resource::<CombatStats>()
             .init_resource::<held_grenade_probe::Probe>()
             .init_resource::<ShotVisuals>()
@@ -3743,12 +3766,16 @@ fn weapon_sounds(
     (mut sounds, mut loops): (MessageWriter<PlaySound>, MessageWriter<LoopSound>),
     mut was_out: Local<bool>,
     mut idle: Local<Option<FormId>>,
+    (anim, f4pa): (Option<Res<WeaponAnim>>, Option<Res<F4paCombatAudio>>),
 ) {
     let out = control.weapon_out;
+    let paired_fists = anim.as_deref().is_some_and(|a| a.t45_bare_fists_only)
+        && c.weapon.is_some() && c.weapon == c.fists
+        && f4pa.as_deref().is_some_and(|s| s.fists_handling);
     let fx = c.weapon.zip(sfx.as_deref()).and_then(|(w, s)| s.forms.weapons.get(&w));
     if out != *was_out {
         *was_out = out;
-        if let Some(sound) = fx.and_then(|f| if out { f.equip } else { f.unequip }) {
+        if let Some(sound) = fx.filter(|_| !paired_fists).and_then(|f| if out { f.equip } else { f.unequip }) {
             sounds.write(PlaySound { sound, at: None });
         }
     }
@@ -3938,7 +3965,7 @@ pub(crate) fn fire(
         anim.swing = None;
         c.flinch_until = 0.0;
     }
-    if c.melee {
+    if c.melee || anim.t45_bare_fists_only {
         c.vats_cone = None;
         return;
     }
@@ -5205,7 +5232,7 @@ fn melee(
     mut hud: Option<ResMut<HudMessage>>,
     (mut messages, mut pushes, mut broken, mut forced): (MessageWriter<ActorHit>, MessageWriter<ActorPush>, MessageWriter<WeaponBroken>, MessageWriter<ForcedHitReaction>),
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
-    (sfx, mut sounds, mut impacts): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>),
+    (sfx, mut sounds, mut impacts, f4pa_audio, mut f4pa_impact): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, Option<Res<F4paCombatAudio>>, Option<ResMut<Messages<F4paFistsImpact>>>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
 ) {
@@ -5215,7 +5242,7 @@ fn melee(
     // VATS mode's swing due now: one tap of Use (vats-mode.md §16.2).
     let vats_tap = vats.as_deref_mut().is_some_and(|v| v.take_swing());
     let Some(id) = c.weapon.filter(|_| c.melee) else { return };
-    if !anim.ready {
+    if !anim.ready || (anim.t45_bare_fists_only && Some(id) != c.fists) {
         c.swings.reset();
         anim.swing = None;
         return;
@@ -5390,6 +5417,15 @@ fn melee(
         // A blow that lands wears the weapon, once however many it strikes (§17); the
         // blow itself is dealt at the condition the weapon had.
         let weapon_condition = item_condition(&sim, FormId::PLAYER_REF, id);
+        let paired_impact = anim.t45_bare_fists_only && Some(id) == c.fists
+            && f4pa_audio.as_deref().is_some_and(|s| s.fists_impact) && f4pa_impact.is_some();
+        if let Some(audio) = f4pa_impact.as_deref_mut().filter(|_| paired_impact) {
+            for (actor, hit) in hits.iter().map(|(a,h)| (Some(*a),h)).chain(struck_world.iter().map(|h| (None,h))) {
+                if hit.part != Some(WEAPON_PART) {
+                    audio.write(F4paFistsImpact { flesh: actor.is_some() });
+                }
+            }
+        }
         // The blow's impacts, as a shot's (the owner's playtest list 5 item 24): blood on
         // the actors struck, dust or sparks on the world, with their sounds.
         if let Some(s) = sfx.as_deref() {
@@ -5404,7 +5440,15 @@ fn melee(
                     Some(impact) => {
                         stats.melee_impacts += 1;
                         debug!("combat: melee impact {impact} ({material}) at ({:.0}, {:.0}, {:.0})", h.point[0], h.point[1], h.point[2]);
-                        show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: FormId::PLAYER_REF, point: h.point, normal: h.normal, dir, actor: actor.map(|a| a as u32), no_spray: false, no_decal: false, splatter: false }, &mut sounds, &mut impacts);
+                        let mut fx = ImpactFx { impact, shooter: FormId::PLAYER_REF, point: h.point, normal: h.normal, dir, actor: actor.map(|a| a as u32), no_spray: false, no_decal: false, splatter: false };
+                        if paired_impact {
+                            if let Some(target) = fx.actor {
+                                (fx.no_spray, fx.no_decal) = blood_flags(script.as_deref(), &sim, target);
+                            }
+                            impacts.write(fx);
+                        } else {
+                            show_impact(s, script.as_deref(), &sim, fx, &mut sounds, &mut impacts);
+                        }
                     }
                     None => debug!("combat: {} has no impact for {material}", w.edid.as_deref().unwrap_or("?")),
                 }
@@ -5720,7 +5764,8 @@ fn actor_attacks(
     let gravity = phys.world.params.gravity;
     // The player blocks with Block held and fists or a melee weapon drawn (combat.md §5.4);
     // NPC blows from its front are then blocked as an NPC's are (combat-ai.md §14.3).
-    let player_guard = (c.melee && control.as_deref().is_some_and(|k| k.aiming) && anim.as_deref().is_some_and(|a| a.ready)).then(|| player.as_deref().map(|p| p.look_dir())).flatten().map(|d| [d[0], d[1]]);
+    let player_guard = (c.melee && control.as_deref().is_some_and(|k| k.aiming)
+        && anim.as_deref().is_some_and(|a| a.ready && (!a.t45_bare_fists_only || c.weapon == c.fists))).then(|| player.as_deref().map(|p| p.look_dir())).flatten().map(|d| [d[0], d[1]]);
     let script_shots = std::mem::take(&mut c.script_shots);
     for (s, scripted) in shots.read().map(|s| (s, false)).chain(script_shots.iter().map(|s| (s, true))) {
         if let Some(probe) = launch_probe.as_deref_mut() { probe.request(s, scripted); }

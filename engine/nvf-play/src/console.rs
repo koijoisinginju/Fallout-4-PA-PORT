@@ -108,9 +108,18 @@ pub struct ConsoleReply {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConsoleSet;
 
+/// Capture the exact selected reference and world at submission, never at dispatch.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum PowerFrameCommand {
+    Spawn,
+    Despawn(u32),
+}
+
 /// The console's state.
 #[derive(Resource, Default)]
 pub struct Console {
+    pub power_frame_command: Option<(u64, PowerFrameCommand)>,
+    selection_epoch: Option<u64>,
     pub open: bool,
     /// The pause menu's Console entry asked for it (the player's Replace Help With Console
     /// tweak): it opens as soon as the world is played again.
@@ -293,6 +302,45 @@ pub fn statements(line: &str) -> Vec<String> {
     }
     out.push(cur);
     out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Engine-only diagnostic; it is deliberately not an NVSE or script function.
+const F4PA_FRAME_TOGGLE: &str = "f4painvisframe";
+
+fn f4pa_frame_request(line: &str) -> Option<Result<fnv_game::functions::toggles::Toggle, &'static str>> {
+    let line = line.trim();
+    let (word, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    if !word.eq_ignore_ascii_case(F4PA_FRAME_TOGGLE) {
+        return None;
+    }
+    Some(if args.trim().is_empty() {
+        Ok(fnv_game::functions::toggles::Toggle::F4paFrame)
+    } else {
+        Err("Usage: f4painvisframe (no arguments)")
+    })
+}
+
+#[cfg(test)]
+mod f4pa_frame_command_tests {
+    use super::{f4pa_frame_request, statements};
+    use fnv_game::functions::toggles::Toggle;
+
+    #[test]
+    fn exact_console_statement_enqueues_the_mechanical_render_toggle() {
+        for typed in ["f4painvisframe", "  F4PaInvisFrame  "] {
+            let words = statements(typed);
+            assert_eq!(words.len(), 1);
+            assert!(matches!(f4pa_frame_request(&words[0]), Some(Ok(Toggle::F4paFrame))));
+        }
+    }
+
+    #[test]
+    fn arguments_references_and_prefixes_do_not_enqueue_a_toggle() {
+        assert!(matches!(f4pa_frame_request("f4painvisframe 1"), Some(Err(_))));
+        for typed in ["player.f4painvisframe", "f4painvisframe2", "f4painvis"] {
+            assert!(f4pa_frame_request(typed).is_none());
+        }
+    }
 }
 
 /// Batch files one console line may run, those they run included (a file running itself
@@ -551,7 +599,11 @@ fn typing(
     (mut index, play, mut poker, location): (ResMut<SearchIndex>, Res<PlayWorld>, MessageWriter<crate::poker::OpenPoker>, Option<Res<crate::Location>>),
     (mut saves, mut loads, save_cfg, mut save_log): (MessageWriter<crate::save::SaveRequest>, MessageWriter<crate::save::LoadRequest>, Res<crate::save::SaveConfig>, ResMut<crate::save::SaveLog>),
     (pipboy, data, player): (Option<Res<crate::pipboy::data::DataState>>, Option<Res<nvf_assets::GameData>>, Option<Res<crate::player::Player>>),
-    (mut view, mut editor): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>),
+    (mut view, mut editor, mut render): (
+        ResMut<crate::collision_view::CollisionView>,
+        ResMut<crate::editor::Editor>,
+        ResMut<RenderToggles>,
+    ),
 ) {
     let typed: Vec<KeyboardInput> = typed.read().filter(|e| switching.as_ref().is_none_or(|s| s.allows(e))).cloned().collect();
     if !c.open {
@@ -652,6 +704,29 @@ fn typing(
                 rec.push(line.clone());
             }
         }
+        if matches!(lower.as_str(), "f4paspawn" | "f4padespawn") {
+            if !rest.is_empty() {
+                c.print("Usage: f4paspawn or f4padespawn (click the empty spawned frame first; no arguments)");
+            } else if c.power_frame_command.is_some() || !runs.is_empty()
+                || script.as_deref().is_some_and(|s| !s.console.is_empty()) {
+                c.print("Run one frame command at a time, on its own line.");
+            } else if lower == "f4paspawn" {
+                c.power_frame_command = Some((sim.world.created_epoch(), PowerFrameCommand::Spawn));
+            } else if let Some(id) = c.selected.filter(|_| c.selection_epoch == Some(sim.world.created_epoch())) {
+                c.power_frame_command = Some((sim.world.created_epoch(), PowerFrameCommand::Despawn(id)));
+            } else {
+                c.print("Click an empty F4PAPORT frame in the console before f4padespawn.");
+            }
+            continue;
+        }
+        // Intercept this engine-only word before it goes to the script compiler.
+        if let Some(request) = f4pa_frame_request(&line) {
+            match request {
+                Ok(toggle) => render.0.push(toggle),
+                Err(message) => c.print(message),
+            }
+            continue;
+        }
         // Where the player stands now, as a travel back to it (the Set Home tweak).
         let here = match (location.as_deref(), player.as_deref()) {
             (Some(l), Some(p)) => Some(Travel { world: l.interior.is_none().then_some(l.world), interior: l.interior, feet: p.feet, heading_deg: p.heading.to_degrees(), pitch_deg: None }),
@@ -739,6 +814,13 @@ fn typing(
                         Err(e) => c.print(e),
                     }
                 }
+            }
+            "help" if ["f4pa", "f4paspawn", "f4padespawn"].iter().any(|s| rest.eq_ignore_ascii_case(s)) => {
+                c.print("f4paspawn: place a power armor frame on clear ground ahead.");
+                c.print("f4padespawn: remove only the selected empty frame created by f4paspawn.");
+            }
+            "help" if rest.eq_ignore_ascii_case(F4PA_FRAME_TOGGLE) => {
+                c.print("f4painvisframe: toggle only the F4PAPORT mechanical frame rendering");
             }
             "help" => {
                 let terms = query_terms(rest);
@@ -1064,6 +1146,7 @@ fn replies(
 
 fn select(c: &mut Console, id: u32, d: &PlayData, sim: &SimState, rt: Option<&mut Runtime>) {
     c.selected = Some(id);
+    c.selection_epoch = Some(sim.world.created_epoch());
     let lines = describe(id, d, sim, rt);
     c.selected_text = lines.join("   ");
     for l in lines {

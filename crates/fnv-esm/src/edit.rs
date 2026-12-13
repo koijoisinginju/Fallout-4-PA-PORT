@@ -637,7 +637,7 @@ mod tests {
         let refr = rec(b"REFR", 0x0000_3000, &[sub(b"NAME", &0x10u32.to_le_bytes()), sub(b"XSCL", &1.0f32.to_le_bytes()), sub(b"DATA", &pos_rot([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]))]);
         let cell = rec(b"CELL", 0x0000_2000, &[sub(b"XCLC", &[2i32.to_le_bytes(), 3i32.to_le_bytes()].concat())]);
         let block = grp([0; 4], 4, &grp([0; 4], 5, &[cell, grp(0x2000u32.to_le_bytes(), 6, &grp(0x2000u32.to_le_bytes(), 8, &refr))].concat()));
-        let world = [rec(b"WRLD", 0x0000_1000, &[sub(b"EDID", b"World ")]), grp(0x1000u32.to_le_bytes(), 1, &block)].concat();
+        let world = [rec(b"WRLD", 0x0000_1000, &[sub(b"EDID", b"World\0")]), grp(0x1000u32.to_le_bytes(), 1, &block)].concat();
         ps[0] = Plugin::parse(&[header(&[]), grp(*b"WRLD", 0, &world)].concat(), "Base.esm".into()).unwrap();
         let lo = LoadOrder::new(&ps).unwrap();
         let s = schema();

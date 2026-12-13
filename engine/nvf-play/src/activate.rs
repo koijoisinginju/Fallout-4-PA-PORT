@@ -260,6 +260,7 @@ pub(crate) fn find_target(
     play: Res<PlayWorld>,
     visuals: crate::PickVisuals,
     mut target: ResMut<Target>,
+    seat: Option<Res<crate::furniture::PlayerSeat>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     control: Option<Res<crate::control::PlayerControl>>,
     mut talkers: Local<HashMap<u32, (bool, f64)>>,
@@ -272,7 +273,8 @@ pub(crate) fn find_target(
     let Some(player) = player else { return };
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
-    let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
+    let occupied = seat.as_deref().and_then(|s| s.frame_input.owner());
+    let mut picker=TargetPicker {occupied,phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
         visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref()};
     let (new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
@@ -324,6 +326,7 @@ pub(crate) fn find_target(
 }
 
 struct TargetPicker<'a,'w,'s>{
+    occupied: Option<u32>,
     phys:Option<&'a mut PhysState>,sim:&'a mut SimState,play:&'a PlayWorld,
     visuals:&'a crate::PickVisuals<'w,'s>,script:Option<&'a mut crate::script::ScriptState>,
     talkers:&'a mut HashMap<u32,(bool,f64)>,parts:Option<&'a crate::hitvol::ActorParts>,
@@ -350,8 +353,13 @@ impl TargetPicker<'_,'_,'_>{
     let mut behind = None;
     // An actor behind bars or a fence the ray stops on (`see_through::actor_behind`).
     let mut through = None;
+    let occupied = self.occupied;
     let hit = phys.and_then(|p| {
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
+        // Filter before both rays so the real target behind the frame can win.
+        if let Some(id) = occupied {
+            filter.exclude.push(fnv_phys::Key::Ref(id));
+        }
         // Trigger volumes do not block the view [hypothesis].
         filter.exclude_layers.insert(layers::TRIGGER);
         let far_hit = p.world.queries().ray(eye, dir, fnv_game::functions::senses::RETICLE_REACH, &filter);
@@ -398,6 +406,9 @@ impl TargetPicker<'_,'_,'_>{
     // Render bounds are in Bevy space; distances are game units in both.
     let (o, d) = (space::to_bevy(eye), space::to_bevy(dir));
     let bounds = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
+        if occupied == Some(r.0) {
+            return None;
+        }
         let t = gt.affine();
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
         let (sc, sr) = pick::bounding_sphere(&t, c, h);
@@ -898,6 +909,26 @@ pub(crate) fn activate(
         pressed_now = full;
         *hold = None;
     }
+    // Use this frame's pick, not the target left over at the start of physics.
+    // Do this before the edge-only early return so every held sample counts.
+    let selected = queued.as_ref().or(touched.as_ref()).or(target.0.as_ref());
+    let free = selected.is_none() && !fired && !full && !crate::quick_loot::holds_input()
+        && !vats.as_deref().is_some_and(|v| v.holds_input())
+        && !wheel.as_deref().is_some_and(|w| w.holds_input())
+        && !locks.as_deref().is_some_and(|l| l.movement)
+        && !screen.as_deref().is_some_and(|s| s.active())
+        && !grab.as_deref().is_some_and(|g| g.tap.is_some() || g.held.is_some());
+    if let Some(reference) = seat.frame_input.sample(
+        free, input.just_pressed(crate::bindings::Control::Activate),
+        input.pressed(crate::bindings::Control::Activate), hold_dt,
+    ) {
+        sit.write(crate::furniture::UseFurniture { reference });
+        return;
+    }
+    // A queued/touched reference can outlive the pick which produced it.
+    if selected.is_some_and(|t| Some(t.form_id) == seat.frame_input.owner()) {
+        return;
+    }
     if !pressed_now && !fired && queued.is_none() && touched.is_none() {
         return;
     }
@@ -918,7 +949,10 @@ pub(crate) fn activate(
         }
         return;
     }
-    let Some(t) = queued.as_ref().or(touched.as_ref()).or(target.0.as_ref()) else {
+    let Some(t) = selected else {
+        if seat.frame_input.owner().is_some() {
+            return;
+        }
         // On furniture with nothing under the crosshair (lying on a bed, the bed is out
         // of view): Activate gets up [design].
         // (Not under the player's Activate Doesn't Stand Up tweak, docs/design/tweaks.md.)

@@ -452,6 +452,92 @@ fn a_dropped_item_is_targeted_by_its_collision_and_taken_back() {
 }
 
 #[test]
+fn occupied_frame_skips_its_collision_and_bounds_but_world_targets_still_work() {
+    let mut app = scene(&[(CHAIR_REF, 40.0), (CHEST_REF, 95.0)]);
+    visual(&mut app, CHAIR_REF, [18.0, 0.0, 100.0]);
+    app.update();
+    assert_eq!(target(&app), Some((CHAIR_REF, Source::Collision)));
+    for worn in [false, true, false] {
+        app.world_mut().resource_mut::<crate::furniture::PlayerSeat>().frame_input.occupy(CHAIR_REF, worn);
+        app.update();
+        assert_eq!(target(&app), Some((CHEST_REF, Source::Collision)));
+    }
+    press_e(&mut app);
+    assert_eq!(drain::<OpenContainer>(&mut app)[0].container, CHEST_REF);
+    assert!(drain::<crate::furniture::UseFurniture>(&mut app).is_empty());
+    app.world_mut().resource_mut::<crate::furniture::PlayerSeat>().frame_input.parked(Some(CHAIR_REF));
+    app.update();
+    assert_eq!(target(&app), Some((CHAIR_REF, Source::Collision)));
+    press_e(&mut app);
+    let requests = drain::<crate::furniture::UseFurniture>(&mut app);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].reference, CHAIR_REF);
+}
+
+#[test]
+fn occupied_frame_never_flashes_when_looking_around_or_activates_from_a_stale_queue() {
+    let mut app = scene(&[(CHAIR_REF, 60.0)]);
+    visual(&mut app, CHAIR_REF, [10.0, 0.0, 100.0]);
+    visual(&mut app, CHAIR_REF, [-10.0, 0.0, 100.0]);
+    app.world_mut().resource_mut::<crate::furniture::PlayerSeat>().frame_input.occupy(CHAIR_REF, true);
+    app.insert_resource(ActivateNext(Some(CHAIR_REF)));
+    for angle in [90.0_f32, -90.0, 0.0, 90.0] {
+        app.world_mut().resource_mut::<Player>().heading = angle.to_radians();
+        app.update();
+        assert_eq!(target(&app), None);
+        assert!(drain::<crate::furniture::UseFurniture>(&mut app).is_empty());
+    }
+    // Exclusion uses the exact instance, not all furniture.
+    visual(&mut app, BED_REF, [30.0, 0.0, 100.0]);
+    app.update();
+    assert_eq!(target(&app), Some((BED_REF, Source::Bounds)));
+}
+
+#[test]
+fn parked_frame_defers_to_real_target_and_only_falls_back_in_empty_space() {
+    let mut app = scene(&[(CHEST_REF, 75.0)]);
+    app.world_mut().resource_mut::<crate::furniture::PlayerSeat>().frame_input.parked(Some(CHAIR_REF));
+    press_e(&mut app);
+    assert_eq!(drain::<OpenContainer>(&mut app)[0].container, CHEST_REF);
+    assert!(drain::<crate::furniture::UseFurniture>(&mut app).is_empty());
+    app.world_mut().resource_mut::<Player>().heading = 0.0;
+    press_e(&mut app);
+    let requests = drain::<crate::furniture::UseFurniture>(&mut app);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].reference, CHAIR_REF);
+}
+
+#[test]
+fn frame_exit_is_a_fresh_half_second_hold_not_a_tap_or_a_locked_press() {
+    fn step(app: &mut App, down: bool) -> bool {
+        // As in the game: physics consumes the prior frame's command, then Activate
+        // samples the current pick and binding. The small test app has no time plugin.
+        let exit = app.world_mut().resource_mut::<crate::furniture::PlayerSeat>().frame_input.occupy(CHAIR_REF, true);
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        if down { keys.press(KeyCode::KeyE); } else { keys.release(KeyCode::KeyE); }
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(50));
+        app.update();
+        exit
+    }
+    let mut app = scene(&[]);
+    app.init_resource::<Time>().init_resource::<crate::control::ControlLocks>();
+    assert!(!step(&mut app, false));
+    for _ in 0..10 { assert!(!step(&mut app, true)); } // edge + 450 ms
+    assert!(!step(&mut app, false));
+    for _ in 0..6 { assert!(!step(&mut app, true)); }
+    app.world_mut().resource_mut::<crate::control::ControlLocks>().movement = true;
+    assert!(!step(&mut app, true));
+    app.world_mut().resource_mut::<crate::control::ControlLocks>().movement = false;
+    for _ in 0..12 { assert!(!step(&mut app, true)); }
+    assert!(!step(&mut app, false));
+    for _ in 0..11 { assert!(!step(&mut app, true)); }
+    assert!(step(&mut app, true));
+    for _ in 0..12 { assert!(!step(&mut app, true)); }
+    assert!(drain::<crate::furniture::UseFurniture>(&mut app).is_empty());
+}
+
+#[test]
 fn activating_furniture_asks_to_use_it_and_says_nothing() {
     let mut app = scene(&[(CHAIR_REF, 80.0), (CHEST_REF, 150.0)]);
     app.update();

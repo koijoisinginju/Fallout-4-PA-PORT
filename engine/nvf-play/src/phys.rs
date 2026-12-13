@@ -1547,6 +1547,31 @@ impl PhysState {
         }
     }
 
+    /// A parked power frame can now stand outside its authored cell. Move the
+    /// stock collision's streaming ownership too, not just its rendered pose.
+    pub fn refresh_parked_frame(&mut self, ctx: &LoadCtx, id: u32) {
+        let r = FormId(id);
+        let Some(s) = ctx.sim.world.peek(r) else { return };
+        let Some(cell) = dropped::phys_cell(ctx.d.index, self.worldspace, self.space, s)
+            .filter(|c| self.cells.contains_key(c)) else { return };
+        if r.is_dynamic() {
+            if !s.f4pa_spawned { return; }
+        } else {
+            if ctx.sim.refs.by_edid("T45StockFrameRef") != Some(r) { return; }
+            // A stock REFR can have multiple holders. Acquire the new one
+            // first, without disturbing the original grid's unload accounting.
+            if let Some(c) = self.cells.get_mut(&cell) {
+                if !c.refs.contains(&id) {
+                    c.refs.push(id);
+                    *self.held.entry(id).or_default() += 1;
+                }
+            }
+            if self.ref_cell.insert(id, cell) != Some(cell) { self.bump_ref_cell_or_created(); }
+        }
+        self.world.remove_ref(id);
+        self.sync_ref(ctx, id);
+    }
+
     /// A created reference (dropped item): collision while it is present and the physics
     /// cell containing it is loaded, none otherwise; tracked in that cell so it unloads
     /// with it.

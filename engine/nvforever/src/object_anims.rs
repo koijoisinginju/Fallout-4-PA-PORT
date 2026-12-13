@@ -267,6 +267,7 @@ pub fn drive(
     mut script: Option<ResMut<ScriptState>>,
     mut rigs: Query<(Entity, &mut GroupRig, Option<&mut Playing>, Option<&mut RigMaterials>, &GlobalTransform)>,
     mut sounds: MessageWriter<ObjectSound>,
+    mut fo4_sounds: MessageWriter<crate::fo4_port::Cue>,
     actors: Query<&ActorRig>,
     sim: Option<Res<nvf_play::sim::SimState>>,
     mut for_actors: ResMut<ActorGroups>,
@@ -435,6 +436,16 @@ pub fn drive(
         // Sound keys of the group playing, passed since last frame.
         if let (Some((_, i)), Some((t0, c0))) = (rig.current, rig.last) {
             if let Some(clip) = rig.clip(i) {
+                if clip.cycle_type == CLAMP && crate::fo4_port::is_t45_frame(rig.source()) {
+                    if let Some((cue, seconds)) = crate::fo4_port::cue(&clip.name) {
+                        // The same crossing rule as native object sound keys: skipped frames
+                        // still cross the key once; a new PlayGroup resets the time cursor.
+                        let key = (p_start + seconds).min(p_ref.stop);
+                        if passed(key, (t0, c0), (t, cycles), p_start) {
+                            fo4_sounds.write(cue);
+                        }
+                    }
+                }
                 for (kt, k) in &clip.text_keys {
                     if passed(*kt, (t0, c0), (t, cycles), p_start) {
                         if let Some(key) = fnv_collide::anim::AnimSequence::sound_of(k) {
@@ -586,6 +597,10 @@ impl Plugin for ObjectAnimsPlugin {
         app.init_resource::<ObjectAnims>()
             .init_resource::<ActorGroups>()
             .add_message::<ObjectSound>()
+            .add_message::<crate::fo4_port::Cue>()
+            .init_resource::<crate::fo4_port::TransitionSounds>()
+            .add_systems(Startup, crate::fo4_port::load)
+            .add_systems(Update, crate::fo4_port::play.after(drive))
             .add_systems(Update, (script_drawn, drive).chain().after(nvf_play::PlaySet::Scripts).before(crate::advance_animations))
             // Before physics poses the collision from it (`nvf_play::phys::pose_groups`):
             // what was drawn last frame.
@@ -644,11 +659,44 @@ mod tests {
 
     fn advance_test_animations(
         time: Res<Time>,
-        playing: Query<&mut Playing>,
+        playing: Query<(Entity, &mut Playing)>,
         transforms: Query<&mut Transform>,
         visibility: Query<&mut Visibility>,
     ) {
-        nvf_assets::anim_play::advance_instances(time, playing, transforms, visibility);
+        nvf_assets::anim_play::advance_instances(time, playing, transforms, visibility, |_, _| None);
+    }
+
+    #[derive(Resource)]
+    struct TestExitClock(Entity, f32);
+
+    fn advance_with_exit_clock(
+        time: Res<Time>,
+        clock: Res<TestExitClock>,
+        playing: Query<(Entity, &mut Playing)>,
+        transforms: Query<&mut Transform>,
+        visibility: Query<&mut Visibility>,
+    ) {
+        nvf_assets::anim_play::advance_instances(time, playing, transforms, visibility, |entity, _| {
+            (entity == clock.0).then_some(clock.1)
+        });
+    }
+
+    #[test]
+    fn external_clock_samples_frame_zero_and_does_not_double_advance() {
+        let mut app = App::new();
+        let clip = make_clip("Backward", 0.25, 1.25, 1.0, CLAMP);
+        let frame = app.world_mut().spawn(Playing::new("frame.nif", &clip, |_| None)).id();
+        let other = app.world_mut().spawn(Playing::new("other.nif", &clip, |_| None)).id();
+        app.insert_resource(Time::<()>::default())
+            .insert_resource(TestExitClock(frame, 0.0))
+            .add_systems(Update, advance_with_exit_clock);
+
+        for (elapsed, delta, other_time) in [(0.0, 0.016, 0.266), (0.037, 0.041, 0.307), (0.101, 0.004, 0.311)] {
+            app.world_mut().resource_mut::<TestExitClock>().1 = elapsed;
+            step_app(&mut app, delta);
+            assert!((app.world().get::<Playing>(frame).unwrap().sequence_time() - (0.25 + elapsed)).abs() < 1e-6);
+            assert!((app.world().get::<Playing>(other).unwrap().sequence_time() - other_time).abs() < 1e-6);
+        }
     }
 
     fn test_app() -> App {
@@ -657,6 +705,7 @@ mod tests {
             .init_resource::<ObjectAnims>()
             .init_resource::<ActorGroups>()
             .add_message::<ObjectSound>()
+            .add_message::<crate::fo4_port::Cue>()
             .insert_resource(ScriptState::over_plugins(&[]))
             .add_systems(Update, (drive, advance_test_animations).chain());
         app

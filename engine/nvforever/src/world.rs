@@ -2011,6 +2011,15 @@ pub fn spawn_model(
         stats.refs_no_model += 1;
         return false;
     };
+    // An F4PAPORT frame can leave its authored cell and be parked elsewhere.
+    // Its per-reference renderer follows the live simulation, not this cell.
+    if crate::furniture::frames::admitted() && crate::fo4_port::is_t45_frame(&path)
+        && base.edid.as_deref() == Some("T45StockFrameProbe")
+        && world.lo.winner(r).is_some_and(|(_, rec)| rec.subrecords().is_ok_and(|s|
+            s.iter().any(|field| &field.sig == b"EDID" && fnv_util::text::decode_z(&field.data) == "T45StockFrameRef")))
+    {
+        return false;
+    }
     if hide.iter().any(|h| path.contains(h.as_str())) {
         return false;
     }
@@ -2074,6 +2083,14 @@ pub fn spawn_model(
         stats.refs_random_start += usize::from(phase > 0.0 && rig.idle.is_some());
         let (root, drawn, nodes) = rig.spawn_nodes(commands, parent, Transform::from_matrix(Mat4::from(rt)), &path, phase);
         commands.entity(root).insert(RefVisual(r));
+        if !scenery && crate::fo4_port::is_t45_frame(&path) {
+            for (shape, &entity) in rig.shapes.iter().zip(&drawn) {
+                if shape.look.0.eq_ignore_ascii_case("T45Frame") {
+                    commands.entity(entity).insert(crate::console_toggles::F4paMechanicalDraw);
+                }
+                crate::t45_wear::inner_skin::spawn(commands, models, &path, r, root, entity, &shape.look.0);
+            }
+        }
         for e in &drawn {
             commands.entity(*e).insert(RefVisual(r));
             if fixture {

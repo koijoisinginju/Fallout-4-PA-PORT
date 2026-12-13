@@ -122,6 +122,7 @@ pub(crate) fn menu_key(
     time: Res<Time<Real>>,
     state: Res<State<PlayState>>,
     mut hold: ResMut<MenuKeyHold>,
+    seat: Option<Res<crate::furniture::PlayerSeat>>,
     mut light: ResMut<Flashlight>,
     mut inventory: MessageWriter<OpenInventory>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
@@ -136,7 +137,7 @@ pub(crate) fn menu_key(
         }
         None => light.toggle(),
     };
-    let playing = *state.get() == PlayState::Playing;
+    let playing = *state.get() == PlayState::Playing && !seat.is_some_and(|s| s.power_frame_transition);
     let light_on_hold = !input.bindings.split_moved(Control::ToggleLight);
     match hold.step_with(input.pressed(Control::MenuMode), input.just_pressed(Control::MenuMode), time.delta_secs(), playing, light_on_hold) {
         KeyOutcome::Nothing => {}

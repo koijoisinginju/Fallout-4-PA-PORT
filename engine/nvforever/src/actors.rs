@@ -487,6 +487,12 @@ pub fn skin_textures<'a>(part: &nvf_assets::actor::PreparedPart, given: Option<&
 /// variant chosen. Parts whose model cannot be loaded are left out (counted in `stats`).
 /// Placed NPCs and the player's body (`player_body.rs`) build their parts here.
 pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: &mut ActorStats) -> Vec<(usize, PartUse)> {
+    part_uses_with_face_proof(a,world,ctx,stats,false)
+}
+
+// Only a /2 player third-person draw needs byte-level proof after GPU upload.
+pub(crate) fn part_uses_with_face_proof(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx,
+    stats: &mut ActorStats, retain_face: bool) -> Vec<(usize, PartUse)> {
     let mut uses = Vec::with_capacity(a.parts.len());
     // The skin textures, each tinted once per actor: the race's upper body texture with
     // the body `.egt`, its hand texture with the hand `.egt` (the left one for both
@@ -565,7 +571,12 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
             // offset of the `.egt` beside the head model.
             if p.role == "head:head" {
                 let _face_span = info_span!("actor::face_tint").entered();
-            if let Some(offset) = fgts.and_then(|fgts| cache.face_offset(ctx, &p.model, fgts)) {
+                let offset = fgts.and_then(|fgts| if retain_face {
+                    cache.resident_player_offset(ctx,&p.model,fgts)
+                } else {
+                    cache.face_offset(ctx,&p.model,fgts)
+                });
+                if let Some(offset) = offset {
                     for (i, _) in takes_texture.iter().enumerate().filter(|(_, &takes)| takes) {
                         if let Some(m) = cache.tinted(&mut ctx.models.materials, &materials[i], &offset) {
                             materials[i] = m;

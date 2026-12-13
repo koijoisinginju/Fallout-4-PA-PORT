@@ -140,7 +140,7 @@ the last four add DLSS Frame Generation. Super Resolution works without those la
 `NvLowLatencyVk.dll` is not downloaded: Reflex uses the driver's `VK_NV_low_latency2` and
 loads that file only as a fallback [documented: #2317; Streamline 2.14.16 Reflex's
 `reflexEntry.cpp` and `vknvll2.cpp`; see
-[Streamline notes](spec-notes/streamline.md#dlss-frame-generation)].
+[Streamline notes](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/spec-notes/streamline.md#dlss-frame-generation)].
 
 Copy only these files. **Do not copy `nvngx_update.exe`**: NVForever refuses to use a `dlss`
 folder that holds a file of that name, because NVIDIA's code would start it without checking
@@ -330,4 +330,4 @@ Earlier builds kept the upscaler in one row, `fsr-upscaling` in `NVForever.ini` 
 rows; once a row is changed, the two rows are saved as `upscaler=` and `upscaler-quality=`, and
 those win over the older line.
 
-How DLSS is built into NVForever: [design/dlss-upscaling.md](design/dlss-upscaling.md).
+How DLSS is built into NVForever: [design/dlss-upscaling.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/dlss-upscaling.md).

@@ -24,9 +24,9 @@
 //!
 //! Getting off plays in a frame placed so that the getting-off clip's first `Bip01`
 //! position is where the getting-on clip left the body: the plain exits start where their
-//! enter clips stop (furniture.md §4), so for them nothing changes; Doc Mitchell's
+//! enter clips stop (furniture.md В§4), so for them nothing changes; Doc Mitchell's
 //! `SpecialIdle_NVDocChairFrontExit` (sequence `SpecialIdle_DocSitLeftExit`) starts its
-//! `Bip01` at (−52.2, 0.1) instead of the seat's (0, 54.3) [observed: the KF], and the
+//! `Bip01` at (в€’52.2, 0.1) instead of the seat's (0, 54.3) [observed: the KF], and the
 //! body jumped 75 units to the side before walking off (owner's playtest list 5 item 40)
 //! [hypothesis: the game plays every exit from where the body sits].
 //!
@@ -35,13 +35,14 @@
 //! are logged once.
 //!
 //! Fidgets while on furniture (state 3 of the IDLE tree) are `idles.rs`'s: they play over
-//! the loop and fade out when getting off starts (furniture.md §8).
+//! the loop and fade out when getting off starts (furniture.md В§8).
 //!
 //! Not done: work spots without getting-on clips (marker 22), checking the entry point
 //! against the navmesh, and sandboxing actors choosing furniture themselves (residents
 //! use the furniture their package names, a bed for Sleep and a seat for Eat packages:
 //! `residents.rs`).
 
+pub(crate) mod frames;
 use crate::actors::ActorWorld;
 use crate::limbs::ActorRig;
 use crate::locomotion::Locomotion;
@@ -147,6 +148,9 @@ struct Plan {
     get_on: Arc<Clip>,
     /// Its VFS path.
     get_on_path: String,
+    t45: bool,
+    /// Reference root at activation, separate from the carrier's seated pivot.
+    anchor: Option<frames::Anchor>,
     /// The loop on the furniture, when the IDLE tree names one, and its VFS path.
     stay: Option<Arc<Clip>>,
     stay_path: Option<String>,
@@ -324,19 +328,27 @@ impl Furnishings {
 
     /// Decide how `who`, standing at `from` (game space), uses `furniture`. `game`
     /// answers the idle conditions that are about the game's state ([`game_value`]).
-    fn plan(&mut self, world: &WorldData, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
+    fn plan(&mut self, world: &WorldData, ctx: &mut ActorCtx, furniture: u32, live: Option<&nvf_play::sim::SimState>, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
         let missing = |what: &str| refused(Refusal::MissingContent, what);
-        let placed = world.index.placement(world.lo, world.schema, furniture).ok_or_else(|| missing("no such reference"))?;
-        let base = placed.base.ok_or_else(|| missing("no base"))?;
+        let active_frame = live.and_then(|s| frames::catalog(self, s)
+            .filter(|(_, base)| s.base_of(furniture) == Some(*base)).map(|_| s));
+        let (base, position, heading, scale, anchor) = if let Some(sim) = active_frame {
+            let (base, at) = frames::live(self, sim, furniture)
+                .ok_or_else(|| missing("frame unavailable or not managed by F4PAPORT"))?;
+            (base.0, at.pos, at.rot[2], at.scale, Some(at))
+        } else {
+            let placed = world.index.placement(world.lo, world.schema, furniture).ok_or_else(|| missing("no such reference"))?;
+            (placed.base.ok_or_else(|| missing("no base"))?, placed.position, placed.rotation[2], placed.scale, None)
+        };
         let record = self.bases.get(&base).ok_or_else(|| missing("not furniture"))?.clone();
         let model = record.model.clone().ok_or_else(|| missing("the furniture has no model"))?;
         let markers = self.markers(&ctx.models.data, &model);
         if markers.is_empty() {
             return Err(missing(&format!("{model} has no furniture markers")));
         }
-        let points = furn::entry_points(&markers, placed.position, placed.rotation[2], placed.scale);
+        let points = furn::entry_points(&markers, position, heading, scale);
         // One user per reference, except where every marker is a seat of its own
-        // (benches, stools around a table) [design, furniture.md §5].
+        // (benches, stools around a table) [design, furniture.md В§5].
         let seats = points.len() > 1 && points.iter().all(|p| matches!(p.marker_id, 14 | 15));
         // Its own earlier use does not count (an actor drawn again).
         let taken: Vec<(usize, u32)> = self.users.get(&furniture).into_iter().flatten().copied().filter(|(_, u)| *u != who.reference).collect();
@@ -361,7 +373,7 @@ impl Furnishings {
         let loop_yaw = stay.as_ref().map_or(standing_yaw, |c| clip_body(c, c.start).yaw);
         let frames = UseFrames::new(&entry, &ends, loop_yaw);
         let travel = Vec3::from_array(ends.stop.bip01) - Vec3::from_array(ends.start.bip01);
-        Ok(Plan { furniture, base, entry, get_on, get_on_path: on.clip, stay, stay_path, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw })
+        Ok(Plan { furniture, base, entry, anchor, get_on, get_on_path: on.clip, t45: crate::fo4_port::is_t45_frame(&model), stay, stay_path, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw })
     }
 
     /// The clip that gets `who` off again, and its VFS path.
@@ -539,7 +551,7 @@ pub struct OnFurniture {
     plan: Plan,
     who: Who,
     stage: Stage,
-    /// What the skeleton plays now and where in it (0–1); read by `locomotion::drive`.
+    /// What the skeleton plays now and where in it (0вЂ“1); read by `locomotion::drive`.
     /// `None` while the actor still walks.
     pub pose: Option<(Arc<BoundClip>, f32)>,
     get_on: Arc<BoundClip>,
@@ -617,7 +629,7 @@ pub fn drive_actors(
         let at = to_game(global.translation());
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
-        let plan = f.plan(&world, &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game_value(&script, func, p)).and_then(|p| {
+        let plan = f.plan(&world, &mut ctx, sit.furniture, None, at.to_array(), who, &|func, p| game_value(&script, func, p)).and_then(|p| {
             // A clip that does not fit is refused here rather than posed wrongly, before
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
@@ -838,6 +850,8 @@ pub fn drive_actors(
 pub struct BodyClip {
     pub clip: Arc<Clip>,
     pub looped: bool,
+    /// T-45 exit time from the same clock that places the furniture body root.
+    pub t45_exit_time: Option<f32>,
     /// Changes when the clip does: the body starts it from its beginning.
     pub serial: u32,
     pub pos: [f32; 3],
@@ -851,12 +865,29 @@ pub struct BodyClip {
 }
 
 #[derive(Resource, Default)]
-pub struct BodyOverride(pub Option<BodyClip>);
+pub struct BodyOverride(pub Option<BodyClip>, pub(crate) Option<crate::t45_wear::PosePair>,
+                        pub(crate) crate::t45_wear::FistsStatus, pub(crate) bool);
+
+impl BodyOverride {
+    pub(crate) fn f4paport_walk_sample(&self) -> Option<crate::t45_wear::RefSample> {
+        self.1.as_ref().and_then(|pair| pair.walk_sample)
+    }
+}
 
 struct PlayerUsing {
     plan: Plan,
     usage: Use,
     get_off: Option<(Arc<Clip>, ClipEnds)>,
+    wear: Option<crate::t45_wear::Clock>,
+}
+
+// Physics uses capsule feet. The carrier and humanoid share the drawn datum.
+// Hold the last support offset during free flight; do not snap to a lower floor.
+fn wear_surface(feet: [f32; 3], remembered: &mut Option<f32>, current: Option<f32>, rest: f32) -> [f32; 3] {
+    if let Some(sink) = current.filter(|s|s.is_finite()) {
+        *remembered = Some(sink);
+    }
+    [feet[0], feet[1], feet[2] - remembered.unwrap_or(rest)]
 }
 
 /// The player's use of furniture.
@@ -864,9 +895,127 @@ struct PlayerUsing {
 pub struct PlayerUse {
     using: Option<PlayerUsing>,
     serial: u32,
+    last_frame: Option<(u64,u32)>,
+    frame_epoch: Option<u64>,
+    wear_origin: Option<(u32,Frame)>,
+    wear_now: Option<Frame>,
+    wear_sink: Option<f32>,
+    wear_pose: Option<crate::t45_wear::PosePair>,
+    source_exit_settle: Option<(f32,f32)>,
+    source_observed_tick: Option<u32>,
+    source_just_closed: bool,
+    source_motion_selected: bool,
 }
 
 impl PlayerUse {
+    // Evidence only: the interval consumed by the actual exit_pair update, not inferred f459.
+    pub(crate) fn f4pa_observed_native_settle(&self,id:u32,frame:u32)->Option<(u32,f32,f32)> {
+        if self.source_observed_tick != Some(frame) {return None;}
+        let u=self.using.as_ref()?;
+        if u.plan.furniture!=id || !u.plan.t45 || u.usage.phase!=Phase::On || !u.usage.leave_wanted
+            || u.wear.is_none() {return None;}
+        let (before,after)=self.source_exit_settle?;
+        Some((self.serial,before,after))
+    }
+    pub(crate) fn f4pa_observed_exit_clock(&self,id:u32,frame:u32)->Option<(u32,f32)> {
+        if self.source_observed_tick != Some(frame) {return None;}
+        let (used,t)=self.power_armor_exit_clock()?;
+        (id==used).then_some((self.serial,t))
+    }
+    /// Current gameplay clock only. No legacy cache/preview can claim it.
+    pub(crate) fn source_draw_clock(&self,tick:u32)
+        ->Option<(crate::player_body::f4paport_source_handoff_rules::Use,
+                   crate::player_body::f4paport_source_handoff_rules::Phase,
+                   bool,Option<&crate::t45_wear::PosePair>)> {
+        use crate::player_body::f4paport_source_handoff_rules::{Phase as Draw, Use as Stamp};
+        if self.source_observed_tick!=Some(tick){return None;}
+        let u=self.using.as_ref()?;
+        if !u.plan.t45{return None;}
+        let entry=(u.usage.phase==Phase::GettingOn).then_some(u.usage.t);
+        let exit=(u.usage.phase==Phase::GettingOff && u.get_off.is_some()).then_some(u.usage.t);
+        let worn=u.usage.phase==Phase::On && self.wear_pose.is_some();
+        Some((Stamp{frame:u.plan.furniture,serial:self.serial,tick},Draw::clocks(entry,worn,exit)?,
+            self.source_just_closed,self.wear_pose.as_ref()))
+    }
+
+    pub(crate) fn wear_draw(&self) -> Option<(u32,f32,f32,[f32;3],[f32;3],Option<&crate::t45_wear::PosePair>)> {
+        let (id,start) = self.wear_origin?;
+        let now = self.wear_now?;
+        Some((id,start.heading,now.heading,now.pos,start.pos,self.wear_pose.as_ref()))
+    }
+
+    fn clear_carrier(&mut self) {
+        self.wear_origin = None;
+        self.wear_now = None;
+        self.wear_sink = None;
+        self.wear_pose = None;
+        self.frame_epoch = None;
+    }
+
+    pub(crate) fn frame_pose(&self) -> Option<frames::Anchor> {
+        let anchor = self.using.as_ref()?.plan.anchor?;
+        let (_, start, heading, now, origin, _) = self.wear_draw()?;
+        Some(anchor.carried(origin, start, now, heading))
+    }
+
+    /// The optional local T-45 lab owns exactly this furniture clip. Other
+    /// furniture and the unarmoured player's appearance do not use its rig.
+    pub(crate) fn t45_worn(&self) -> bool {
+        Self::t45_switch_enabled() && self.using.as_ref().is_some_and(|u| {
+            u.usage.phase == Phase::On && u.plan.t45
+        })
+    }
+
+    pub(crate) fn source_entry_anchor(&self)->Option<&Clip>{
+        self.source_courier_active().then_some(self.using.as_ref()?.plan.get_on.as_ref())
+    }
+
+    pub(crate) fn source_courier_active(&self) -> bool {
+        self.source_motion_selected && self.source_uses_t45()
+    }
+
+    pub(crate) fn source_uses_t45(&self)->bool {
+        self.using.as_ref().is_some_and(|u|u.plan.t45)
+    }
+
+    pub(crate) fn t45_transition(&self) -> bool {
+        Self::t45_switch_enabled() && self.using.as_ref().is_some_and(|u| {
+            u.plan.t45 && matches!(u.usage.phase, Phase::GettingOn | Phase::GettingOff)
+        })
+    }
+
+    fn t45_switch_enabled() -> bool {
+        crate::fo4_port::active().is_some()
+    }
+
+    /// A complete native package keeps frame opening/closing and the pilot on
+    /// the same elapsed time, including the first sample at zero.
+    pub(crate) fn power_armor_entry_clock(&self) -> Option<(u32, f32)> {
+        let entry = self.f4paport_v2_entry_clock()?;
+        if self.source_motion_selected {return Some(entry);}
+        let (_, package) = crate::fo4_port::active()?;
+        let native = crate::t45_wear::native_pilot_ready()
+            && package.join("meshes/t45worn/f4paport-transition-bindings.ready").is_file();
+        // Live FNV glove/face and the moving frame must follow the same
+        // furniture playhead as the approved evaluated entry overlay.
+        (native || crate::player_body::f4paport_v2_cache::ready()).then_some(entry)
+    }
+
+    /// The approved ABI3 mesh overlay uses the actual entry phase. Its own verified
+    /// package and draw gates do not rely on the legacy native rig marker.
+    pub(crate) fn f4paport_v2_entry_clock(&self) -> Option<(u32, f32)> {
+        let u = self.using.as_ref()?;
+        (u.plan.t45 && u.usage.phase == Phase::GettingOn)
+            .then_some((u.plan.furniture, u.usage.t))
+    }
+
+    /// Same clip-relative clock used by the pilot's NVFT45Exit01.
+    pub(crate) fn power_armor_exit_clock(&self) -> Option<(u32, f32)> {
+        let u = self.using.as_ref()?;
+        (u.plan.t45 && u.usage.phase == Phase::GettingOff && u.get_off.is_some())
+            .then_some((u.plan.furniture, u.usage.t))
+    }
+
     /// Whether the player is on furniture (getting on, on it, or getting off).
     pub fn in_use(&self) -> bool {
         self.using.is_some()
@@ -884,37 +1033,85 @@ fn root_at(frame: &Frame, clip: &Clip, t: f32) -> [f32; 3] {
 /// The player's use of furniture: start it on activation, advance it, end it.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_player(
-    time: Res<Time>,
+    (time,frame_count): (Res<Time>,Res<bevy::diagnostic::FrameCount>),
+    (play_state, wait_menu): (Res<State<nvf_play::PlayState>>, Option<Res<nvf_play::wait::WaitMenu>>),
     f: Option<ResMut<Furnishings>>,
-    world: Res<WorldData>,
-    mut asked: MessageReader<UseFurniture>,
-    mut seat: ResMut<PlayerSeat>,
-    mut state_: ResMut<PlayerUse>,
+    (world, mut sim, location): (Res<WorldData>, ResMut<nvf_play::sim::SimState>, Res<nvf_play::Location>),
+    (mut asked, mut landed): (MessageReader<UseFurniture>, MessageReader<nvf_play::rumble::Landed>),
+    (mut seat, mut state_, source): (ResMut<PlayerSeat>, ResMut<PlayerUse>,
+        Option<Res<crate::player_body::f4paport_head_ecs::Observer>>),
     mut body: ResMut<BodyOverride>,
     player: Res<nvf_play::player::Player>,
     mut control: ResMut<nvf_play::control::PlayerControl>,
     mut phys: ResMut<nvf_play::phys::PhysState>,
+    (intent, stance): (Res<nvf_play::player::MoveIntent>, Option<Res<nvf_play::stance::StanceMotion>>),
     body_state: Res<crate::player_body::PlayerBody>,
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
     mut script: Option<ResMut<ScriptState>>,
-    (mut hud, mut rest): (ResMut<nvf_play::activate::HudMessage>, MessageWriter<nvf_play::wait::OpenWait>),
+    (mut hud, mut rest, combat, weapon, mut audio): (
+        ResMut<nvf_play::activate::HudMessage>, MessageWriter<nvf_play::wait::OpenWait>,
+        Option<Res<nvf_play::combat::Combat>>, Res<nvf_play::combat::WeaponAnim>, MessageWriter<crate::fo4_port::Cue>,
+    ),
 ) {
-    let Some(mut f) = f else { return };
+    // BodySet follows player physics. Drain even outside wear so an old
+    // impact cannot carry across entry, exit, or the moved_away path below.
+    let touchdown = landed.read().last().map(|event| event.speed);
+    if intent.sneak {
+        // Same post-physics sampling point for both sides of the Ctrl comparison.
+        // Opt into this log target for a controlled straight, flat traverse.
+        debug!(target: "f4pa::crouch_trace",
+            "t={:.5} feet={:?} worn={} forward={:.3} right={:.3} walk={} grounded={}",
+            time.elapsed_secs_f64(), player.feet, state_.t45_worn(), intent.forward,
+            intent.right, intent.walk, phys.player.as_ref().is_some_and(|c| c.grounded));
+    }
+    seat.power_frame_worn = false;
+    seat.power_frame_transition = false;
+    seat.power_frame_run_cap = None;
+    seat.power_frame_crouch = None;
+    seat.power_frame_landing_hold = false;
+    let Some(mut f) = f else {
+        seat.frame_input.parked(None);
+        return;
+    };
     let dt = time.delta_secs().min(0.1);
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
     let who = Who { reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, female: body_state.female().unwrap_or(false) };
     let st = &mut *state_;
+    body.1 = None;
+    body.2 = Default::default();
+    body.3 = false;
+    st.wear_pose = None;
+    st.source_exit_settle = None;
+    st.source_observed_tick = Some(frame_count.0);
+    st.source_just_closed = false;
+    let source_motion=source.as_deref().and_then(|o|o.source_motion());
+    st.source_motion_selected=source_motion.is_some();
+    let playing = *play_state.get() == nvf_play::PlayState::Playing
+        && !wait_menu.as_deref().is_some_and(nvf_play::wait::WaitMenu::is_open);
+    if st.frame_epoch.is_some_and(|epoch| epoch != sim.world.created_epoch()) {
+        seat.moved_away = true;
+    }
     for UseFurniture { reference } in asked.read().copied() {
+        if seat.moved_away { continue; }
+        if seat.frame_input.owner() == Some(reference) {
+            continue;
+        }
         match &mut st.using {
             // Activating the furniture one is on: get up (not under the player's Activate
             // Doesn't Stand Up tweak, docs/design/tweaks.md).
             Some(u) if u.plan.furniture == reference => seat.leave |= !nvf_play::tweaks::SEAT_KEEPS_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed),
             Some(_) => {}
-            None => match f.plan(&world, &mut ctx, reference, player.feet, who, &|func, p| game_value(&script, func, p)) {
+            None => match f.plan(&world, &mut ctx, reference, Some(&sim), player.feet, who, &|func, p| game_value(&script, func, p)) {
                 // Beds as seats: the player lies down as a sleeping actor does [owner
                 // request 2026-10-10], and once lying the Sleep menu opens (below).
                 Ok(plan) => {
+                    if let Some(at) = plan.anchor {
+                        if !frames::reachable(&sim, *location, reference, at, player.feet, 256.) {
+                            hud.show("Power armor is no longer nearby.".into());
+                            continue;
+                        }
+                    }
                     info!(
                         "furniture: the player {} {reference:08X} by marker {} (ID {}); clips {} / {}",
                         if furn::is_bed(plan.entry.marker_id) { "lies down on" } else { "uses" },
@@ -926,10 +1123,20 @@ pub fn drive_player(
                     f.take(&plan, who.reference);
                     // Sitting puts the weapon away [design].
                     control.weapon_out = false;
-                    let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, plan.get_on.length());
+                    let mut entry_duration=plan.get_on.length();
+    if plan.t45 && (entry_duration-251.0/30.0).abs() < 0.0015
+        && (source_motion.is_some() || crate::player_body::f4paport_v2_cache::ready()) {
+        entry_duration=252.0/30.0;
+    }
+    let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, entry_duration);
+                    if plan.anchor.is_some() {
+                        st.frame_epoch = Some(sim.world.created_epoch());
+                        st.last_frame = None;
+                        frames::play_instance(&mut script, &mut sim, plan.furniture, "Forward");
+                    }
                     tell_scripts(&mut script, who.reference, Some((&plan, state::GETTING_ON)));
                     st.serial += 1;
-                    st.using = Some(PlayerUsing { plan, usage, get_off: None });
+                    st.using = Some(PlayerUsing { plan, usage, get_off: None, wear: None });
                     seat.leave = false;
                 }
                 Err(why) => {
@@ -945,7 +1152,10 @@ pub fn drive_player(
     // handling is not captured] (#5325: the Anchorage simulation pod's MoveTo left the
     // player pinned to the pod's position in the simulation's worldspace, still sitting).
     if std::mem::take(&mut seat.moved_away) {
+        seat.frame_input.parked(None);
         if let Some(u) = st.using.take() {
+            st.clear_carrier();
+            st.last_frame = None;
             seat.hold = None;
             seat.bed = false;
             seat.on = None;
@@ -962,11 +1172,33 @@ pub fn drive_player(
         }
     }
     let Some(u) = st.using.as_mut() else {
+        // Preserve re-entry near the parked frame, but dispatch it through Activate
+        // only after current-frame world targets and modal input have first refusal.
+        let nearby = st.last_frame.and_then(|(epoch, id)| {
+            if !playing || sim.world.created_epoch() != epoch { return None; }
+            let (_, at) = frames::live(&f, &sim, id)?;
+            let cell = sim.world.peek(FormId(id))?.cell?;
+            let d = Vec3::from_array(player.feet) - Vec3::from_array(at.pos);
+            (frames::same_space(&sim, *location, cell) && d.length() < 144.).then_some(id)
+        });
+        seat.frame_input.parked(nearby);
         seat.leave = false;
         return;
     };
-    if std::mem::take(&mut seat.leave) {
-        u.usage.leave_wanted = true;
+    body.3 = u.plan.t45;
+    let leave = std::mem::take(&mut seat.leave);
+    if let Some(wear) = u.wear.as_ref() {
+        let stable = playing && u.usage.phase == Phase::On && !u.usage.leave_wanted
+            && !wear.holds_landing_movement()
+            && phys.player.as_ref().is_some_and(|p| p.grounded && !p.swimming);
+        if seat.frame_input.occupy(u.plan.furniture, stable) {
+            u.usage.leave_wanted = true;
+        }
+    } else if u.plan.t45 && matches!(u.usage.phase, Phase::GettingOn | Phase::GettingOff) {
+        seat.frame_input.occupy(u.plan.furniture, false);
+    } else {
+        seat.frame_input.parked(None);
+        if leave { u.usage.leave_wanted = true; }
     }
     let ev = u.usage.advance(dt);
     if ev == Some(UseEvent::GotOn) {
@@ -974,26 +1206,117 @@ pub fn drive_player(
         st.serial += 1;
         info!("furniture: the player is on {:08X}", u.plan.furniture);
         tell_scripts(&mut script, who.reference, Some((&u.plan, state::ON)));
-        // Lying on a bed: the Sleep menu comes up by itself (wait-menu.md §8).
+        if u.plan.t45 && u.plan.stay.is_some()
+            && (source_motion.is_some() || crate::t45_wear::ready()) {
+            let on = u.plan.frames.on;
+            st.wear_origin = Some((u.plan.furniture,on));
+            st.wear_now = Some(on);
+            st.wear_sink = None;
+            u.wear = Some(source_motion.as_ref().map_or_else(crate::t45_wear::Clock::default,
+                |motion|crate::t45_wear::Clock::source(motion.clone())));
+            u.usage.leave_wanted = false;
+            phys.world.remove_ref(u.plan.furniture);
+            control.pov = nvf_play::control::Pov::Third;
+            st.source_just_closed = true;
+            info!("F4PAPORT: entry -> worn; seated pose kept");
+        }
+        // Lying on a bed: the Sleep menu comes up by itself (wait-menu.md В§8).
         if u.usage.is_bed() {
             seat.bed = true;
             seat.on = Some(u.plan.furniture);
             rest.write(nvf_play::wait::OpenWait::default());
         }
     }
-    if u.usage.phase == Phase::On && u.usage.leave_wanted && u.usage.leave() {
+    let settled=u.wear.as_ref().is_none_or(crate::t45_wear::Clock::exit_settled);
+    if u.usage.phase == Phase::On && u.usage.leave_wanted && settled && u.usage.leave() {
         let clip = f.get_off(&mut ctx, &u.plan, who, &|func, p| game_value(&script, func, p)).map(|(_, c)| c);
+        if u.wear.take().is_some() {
+            control.weapon_out = false;
+            if let Some(now) = st.wear_now {
+                let turn=now.heading-u.plan.frames.on.heading;
+                let shift=Vec3::from_array(u.plan.frames.clip.pos)-Vec3::from_array(u.plan.frames.on.pos);
+                u.plan.frames.clip.pos=(Vec3::from_array(now.pos)+Quat::from_rotation_z(-turn)*shift).to_array();
+                u.plan.frames.clip.heading+=turn;
+                u.plan.frames.on=now;
+            }
+            info!("F4PAPORT: worn -> exit at the carried frame");
+        }
         u.usage.begin_leaving(clip.as_ref().map_or(0.0, |c| c.length()));
         u.get_off = clip.map(|c| (c.clone(), clip_ends(&c)));
         st.serial += 1;
+        if u.plan.anchor.is_some() {
+            frames::play_instance(&mut script, &mut sim, u.plan.furniture, "Backward");
+        }
         tell_scripts(&mut script, who.reference, Some((&u.plan, state::GETTING_OFF)));
+    }
+    if let Some(wear) = &mut u.wear {
+        seat.power_frame_worn = true;
+        let on=u.plan.frames.on;
+        let old=st.wear_now.unwrap_or(on);
+        let now = if ev == Some(UseEvent::GotOn) {
+            on // The entry anchor is already in drawn units.
+        } else {
+            let current = phys.player.as_ref().filter(|c| c.grounded || c.swimming)
+                .map(|_| phys.drawn_sink_of(FormId::PLAYER_REF.0));
+            let rest = phys.player.as_ref().map_or(0., |c| c.gap);
+            // No seat-release StepLift: do not apply the visual rise twice.
+            Frame{pos:wear_surface(player.feet,&mut st.wear_sink,current,rest),heading:player.heading}
+        };
+        let delta = (Vec3::from_array(now.pos)-Vec3::from_array(old.pos)).truncate();
+        let travel = crate::t45_wear::local_travel(delta, now.heading);
+        let grounded=phys.player.as_ref().is_none_or(|c|c.grounded);
+        let vertical=phys.player.as_ref().map_or(0.,|c|c.vertical_speed);
+        let move_intent=Vec2::new(intent.right,intent.forward);
+        let sprint=stance.as_deref().is_some_and(|x|x.sprinting&&x.sprint_share>=nvf_play::sprint::RUN_GAIT_FROM);
+        let source_before=u.usage.leave_wanted.then(||wear.exit_observation_elapsed());
+        let pose=if u.usage.leave_wanted { wear.exit_pair(dt) }
+            else { wear.step(dt,travel,move_intent,intent.walk,sprint,intent.sneak,grounded,vertical,
+                if ev==Some(UseEvent::GotOn) { None } else { touchdown },
+                combat.as_deref(), &weapon, &control, time.delta_secs(), &mut audio) };
+        if !u.usage.leave_wanted {
+            seat.power_frame_run_cap = wear.run_cap();
+            seat.power_frame_crouch = wear.crouch_handoff(intent.sneak);
+            seat.power_frame_landing_hold = grounded && wear.holds_landing_movement();
+        }
+        body.2 = if u.usage.leave_wanted { Default::default() } else { wear.fists_status() };
+        body.2.worn = true;
+        // Saves stand the player up. Keep the last grounded shell root, never
+        // the capsule datum or an airborne pose, for the independent parked ref.
+        if grounded && ev != Some(UseEvent::GotOn) {
+            if let (Some(anchor), Some((id, start))) = (u.plan.anchor, st.wear_origin) {
+                frames::park(&mut sim, *location, id, anchor.carried(start.pos, start.heading, now.pos, now.heading));
+            }
+        }
+        st.wear_now=Some(now);
+        st.wear_pose=pose.clone();
+        if pose.is_some() {
+            st.source_exit_settle=source_before.map(|before|(before,wear.exit_observation_elapsed()));
+        }
+        body.1=pose;
+        body.0=u.plan.stay.as_ref().map(|c|BodyClip{clip:c.clone(),looped:true,t45_exit_time:None,
+            serial:st.serial,pos:now.pos,heading:now.heading,lying:false,under:None});
+        if ev==Some(UseEvent::GotOn) {
+            // The preceding clipped pose is exactly where the first wearable frame starts.
+            // Keep the hold for this one sample, then give movement back to physics.
+            seat.hold=Some(on.pos);
+        } else if u.usage.leave_wanted {
+            // Freeze physics in capsule units. Exit/park retain the visual pivot.
+            seat.hold=Some(player.feet);
+        } else { seat.hold=None; }
+        seat.on=None;
+        seat.seated=false;
+        seat.getting_off=false;
+        return;
     }
     let frames = u.plan.frames;
     let lying = u.usage.is_bed();
+    let hold_worn_transition = PlayerUse::t45_switch_enabled()
+        && u.plan.t45;
     let shown = match u.usage.phase {
         Phase::GettingOn => Some(BodyClip {
             clip: u.plan.get_on.clone(),
             looped: false,
+            t45_exit_time: None,
             serial: st.serial,
             pos: root_at(&frames.clip, &u.plan.get_on, u.usage.t),
             heading: frames.clip.heading,
@@ -1001,10 +1324,11 @@ pub fn drive_player(
             under: None,
         }),
         Phase::On => Some(match &u.plan.stay {
-            Some(stay) => BodyClip { clip: stay.clone(), looped: true, serial: st.serial, pos: frames.on.pos, heading: frames.on.heading, lying, under: None },
+            Some(stay) => BodyClip { clip: stay.clone(), looped: !hold_worn_transition, t45_exit_time: None, serial: st.serial, pos: frames.on.pos, heading: frames.on.heading, lying, under: None },
             None => BodyClip {
                 clip: u.plan.get_on.clone(),
                 looped: false,
+            t45_exit_time: None,
                 serial: st.serial,
                 pos: root_at(&frames.clip, &u.plan.get_on, f32::MAX),
                 heading: frames.clip.heading,
@@ -1015,6 +1339,7 @@ pub fn drive_player(
         Phase::GettingOff if ev != Some(UseEvent::GotOff) => u.get_off.as_ref().map(|(c, _)| BodyClip {
             clip: c.clone(),
             looped: false,
+            t45_exit_time: u.plan.t45.then_some(u.usage.t),
             serial: st.serial,
             pos: root_at(&frames.clip, c, u.usage.t),
             heading: frames.clip.heading,
@@ -1026,6 +1351,7 @@ pub fn drive_player(
     match shown {
         Some(b) => {
             seat.hold = Some(b.pos);
+            seat.power_frame_transition = u.plan.t45 && matches!(u.usage.phase, Phase::GettingOn | Phase::GettingOff);
             seat.bed = lying && u.usage.phase != Phase::GettingOff;
             seat.on = Some(u.plan.furniture);
             seat.seated = u.usage.phase == Phase::On;
@@ -1040,6 +1366,7 @@ pub fn drive_player(
                 None => Frame { pos: u.plan.entry.pos, heading: u.plan.entry.heading },
             };
             phys.place_player(end.pos, 60.0, 200.0);
+            seat.frame_input.parked(None);
             seat.hold = None;
             seat.bed = false;
             seat.on = None;
@@ -1049,7 +1376,15 @@ pub fn drive_player(
             f.release(u.plan.furniture, who.reference);
             info!("furniture: the player got off {:08X}", u.plan.furniture);
             tell_scripts(&mut script, who.reference, None);
+            if let (Some(anchor), Some((id, start)), Some(now)) = (u.plan.anchor, st.wear_origin, st.wear_now) {
+                let parked = anchor.carried(start.pos, start.heading, now.pos, now.heading);
+                if frames::park(&mut sim, *location, id, parked) {
+                    st.last_frame = Some((sim.world.created_epoch(), id));
+                    info!("F4PAPORT: parked {id:08X} at {:?} yaw {}", parked.pos, parked.rot[2]);
+                }
+            }
             st.using = None;
+            st.clear_carrier();
         }
     }
 }
@@ -1080,7 +1415,7 @@ mod tests {
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
     /// The numbers of `chair_forwardenter`, `chair_forwardexit` and Doc Mitchell's
-    /// `SpecialIdle_NVDocChairFrontExit` (furniture.md §4; Bip01 from the KF's B-spline).
+    /// `SpecialIdle_NVDocChairFrontExit` (furniture.md В§4; Bip01 from the KF's B-spline).
     #[test]
     fn exits_start_where_the_body_sits() {
         let at = |x: f32, y: f32| BodyAt { bip01: [x, y, 0.0], yaw: 0.0 };
@@ -1167,5 +1502,29 @@ mod tests {
         }
         // Game space and the world root's space.
         assert_eq!(to_game(Vec3::new(1.0, 3.0, -2.0)), Vec3::new(1.0, 2.0, 3.0));
+    }
+}
+
+#[cfg(test)]
+mod f4pa_support_tests {
+    use super::wear_surface;
+    #[test]
+    fn drawn_handoff_walk_air_exit() {
+        let mut last=None;
+        assert_eq!(wear_surface([0.,0.,103.5],&mut last,Some(3.5),3.5),[0.,0.,100.]);
+        assert_eq!(wear_surface([1.,2.,110.],&mut last,Some(3.5),3.5),[1.,2.,106.5]);
+        assert_eq!(wear_surface([1.,2.,112.],&mut last,Some(-2.),3.5),[1.,2.,114.]);
+        assert_eq!(wear_surface([1.,2.,124.],&mut last,None,3.5),[1.,2.,126.]);
+        assert_eq!(wear_surface([2.,3.,105.],&mut last,Some(f32::NAN),3.5),[2.,3.,107.]);
+        assert_eq!(wear_surface([2.,3.,105.],&mut last,Some(4.),3.5),[2.,3.,101.]);
+    }
+    #[test]
+    fn repeated_reentry_has_no_accumulated_offset() {
+        for floor in [4320.,4317.,4323.] {
+            let mut last=None;
+            for x in [0.,10.,20.] {
+                assert_eq!(wear_surface([x,3.,floor+3.5],&mut last,Some(3.5),3.5),[x,3.,floor]);
+            }
+        }
     }
 }

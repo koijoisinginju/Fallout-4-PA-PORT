@@ -207,7 +207,7 @@ impl FaceGenCache {
         out
     }
 
-    fn egt(&mut self, data: &GameData, path: &str) -> Option<Arc<Egt>> {
+    pub(crate) fn egt(&mut self, data: &GameData, path: &str) -> Option<Arc<Egt>> {
         let time = &mut self.egt_time;
         self.egt
             .entry(path.to_string())
@@ -225,6 +225,17 @@ impl FaceGenCache {
     /// a material with [`Self::tinted`].
     pub fn face_offset(&mut self, ctx: &mut ActorCtx, model: &str, fgts: &[f64]) -> Option<Handle<Image>> {
         self.offset(ctx, false, sibling(model, "egt"), fgts)
+    }
+
+    /// An offset cached for ordinary actors is render-only. After extraction
+    /// its handle can remain valid but its CPU bytes can no longer be attested.
+    /// Build this player's own texture from the same live EGT and coefficients.
+    /// Do not upgrade, retint or retain unrelated NPC image data.
+    pub(crate) fn resident_player_offset(&mut self, ctx: &mut ActorCtx, model: &str, fgts: &[f64]) -> Option<Handle<Image>> {
+        let file=self.egt(&ctx.models.data,&sibling(model,"egt"))?;
+        let mut image=make_offset(&file,fgts).ok()?;
+        image.asset_usage |= bevy::asset::RenderAssetUsages::MAIN_WORLD;
+        Some(ctx.models.images.add(image))
     }
 
     /// An NPC's body skin offset: the race's "Upper Body Texture" `.egt` (`egt`, archive

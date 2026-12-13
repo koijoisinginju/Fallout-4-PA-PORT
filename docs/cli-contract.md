@@ -895,5 +895,5 @@ existing command exit and compile/result rows. Trace counts may
 already be deduplicated by the runtime and are not total invocation counts.
 
 Limits, private-output boundaries, provenance and portable fixtures are described in
-[scoped mod diagnostics](handoff/mod-diagnostic-cli.md). No output is a native or
+[scoped mod diagnostics](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/handoff/mod-diagnostic-cli.md). No output is a native or
 full-profile compatibility verdict.

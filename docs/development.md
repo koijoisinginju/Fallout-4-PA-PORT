@@ -70,7 +70,7 @@ cd parity-lab && python -m fnvlab run                             # summary in r
 
 The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)
-and [adr/](adr/).
+and [adr/](https://github.com/LootJunkieAzza/NVForever/tree/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/adr).
 
 ## Running
 
@@ -106,7 +106,7 @@ playtests, `tools/play/Play.ps1` starts the game at named places
   house). Their text is still logged; a box with a choice still waits for the player.
   Every `--play` smoke scenario runs with it unless it sets `messages = true`.
 - `--graphics enhanced`: the optional modern look
-  ([design/graphics-enhanced.md](design/graphics-enhanced.md)). The default, `vanilla`, is
+  ([design/graphics-enhanced.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/graphics-enhanced.md)). The default, `vanilla`, is
   the original's look and the one every test compares. `--sun-shadows` turns on sun
   shadows (off by default in both looks).
 - `--no-voice`, `--no-sound`, `--no-music` silence parts of the audio.
@@ -119,7 +119,7 @@ More options: `--world <WRLD>`, `--pitch`, `--weather`, `--fov`, `--size WxH`,
 Keys in `--play` are the game's defaults (W/A/S/D, E use, Tab Pip-Boy, T wait, F5/F9
 quicksave/quickload, Esc pause, `` ` `` console, F12 screenshot, saved as
 `nvforever-NNN.png` in the home's `screenshots` folder at the first free number); the full list is in
-[spec-notes/controls.md](spec-notes/controls.md). In the explorer:
+[spec-notes/controls.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/spec-notes/controls.md). In the explorer:
 W/A/S/D move, Q/E down/up, Shift faster, right mouse drag look, wheel speed, `[`/`]` hour.
 
 The asset viewer:
@@ -172,16 +172,16 @@ How the lab works: [parity-lab/README.md](../parity-lab/README.md); the capture 
 | Layer | Scope | Design |
 |---|---|---|
 | 0 | Ground truth, parity lab, capture tools, smoke runner | `parity-lab/`, `tools/capture/`, `tools/smoke/` |
-| 1 | BSA reader, ESM/ESP parser, load order, schemas | [design/layer1.md](design/layer1.md) |
+| 1 | BSA reader, ESM/ESP parser, load order, schemas | [design/layer1.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/layer1.md) |
 | 2 | NIF, DDS, KF assets, viewer | [design/layer2.md](design/layer2.md) |
-| 3 | World and rendering | [design/layer3.md](design/layer3.md) |
-| 4 | Core simulation, collision, physics, play | [design/layer4.md](design/layer4.md) |
-| 5 | Scripting | [design/layer5.md](design/layer5.md), [design/script-function-coverage.md](design/script-function-coverage.md) |
+| 3 | World and rendering | [design/layer3.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/layer3.md) |
+| 4 | Core simulation, collision, physics, play | [design/layer4.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/layer4.md) |
+| 5 | Scripting | [design/layer5.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/layer5.md), [design/script-function-coverage.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/script-function-coverage.md) |
 | 6 | Gameplay: AI, dialogue, combat, followers, crime, aid, progression | per-system designs in [design/](design/) |
 | 7 | Interface, audio, saves | per-system designs in [design/](design/) |
 
 What is done per layer and system: [status.md](status.md). Decisions and questions for the
-owner: [owner-review.md](owner-review.md).
+owner: [owner-review.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/owner-review.md).
 
 ## Layout
 

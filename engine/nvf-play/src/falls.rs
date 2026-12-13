@@ -134,6 +134,8 @@ pub const WORLD_NO_NPC_FALL_DAMAGE: u8 = 0x40;
 pub struct Fell {
     pub actor: FormId,
     pub height: f32,
+    /// Snapshot taken by player physics at the actual touchdown.
+    pub power_frame_worn: bool,
     /// The feet where it landed (game space).
     pub feet: [f32; 3],
 }
@@ -258,6 +260,13 @@ fn hurt(
         }
     }
     for f in fell.read() {
+        // Do not route a protected fall through apply_hit: that also produces
+        // a leg hit, pain, HUD and flinch. The independent touchdown event
+        // still reaches the paired animation and F4PA audio.
+        if f.actor == FormId::PLAYER_REF && f.power_frame_worn {
+            info!("F4PA: protected player touchdown from {:.0} units", f.height);
+            continue;
+        }
         let rules = *falls.rules.get_or_insert_with(|| FallRules::from_world(&sim.world));
         // The player's tweak: Endurance raises the safe height [design: docs/design/tweaks.md].
         let per = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(0.0, |rt| rt.game.tweaks.fall_height_per_endurance);

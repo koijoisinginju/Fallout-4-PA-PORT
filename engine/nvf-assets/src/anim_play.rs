@@ -1536,11 +1536,22 @@ pub fn advance(time: Res<Time>, mut state: ResMut<AnimState>, mut transforms: Qu
 /// Advance every [`Playing`] component (world objects with their own animation), posing
 /// their nodes and showing and hiding them ([`Playing::show`]). Returns how many nodes
 /// switched between shown and hidden.
-pub fn advance_instances<F: bevy::ecs::query::QueryFilter>(time: Res<Time>, mut playing: Query<&mut Playing, F>, mut transforms: Query<&mut Transform>, mut visibility: Query<&mut Visibility>) -> usize {
+pub fn advance_instances<F: bevy::ecs::query::QueryFilter>(
+    time: Res<Time>,
+    mut playing: Query<(Entity, &mut Playing), F>,
+    mut transforms: Query<&mut Transform>,
+    mut visibility: Query<&mut Visibility>,
+    mut external_time: impl FnMut(Entity, &Playing) -> Option<f32>,
+) -> usize {
     let dt = time.delta_secs();
     let mut switched = 0;
-    for mut p in &mut playing {
-        let held = p.held;
+    for (entity, mut p) in &mut playing {
+        let held = if let Some(seconds) = external_time(entity, &p) {
+            p.time = (p.start + seconds).clamp(p.start, p.stop);
+            true
+        } else {
+            p.held
+        };
         p.step(dt, held, &mut transforms);
         if !p.shows.is_empty() {
             switched += p.show(&mut visibility);

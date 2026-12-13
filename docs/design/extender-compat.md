@@ -352,7 +352,7 @@ so it parallelises well across sessions.
    (JIP LN's `[GamePatches]`, JohnnyGuitar's fixes) is not read from the extender's INI as
    is. Each patch that is wanted becomes its own named NVForever option, **off by default**,
    in its own issue and pull request, with a settings row
-   ([settings-page.md](settings-page.md) §0) and the INI comment it follows cited with the
+   ([settings-page.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/settings-page.md) §0) and the INI comment it follows cited with the
    extender's version.
 5. **Version to target**: the current releases of each extender at the time Phase 0 runs,
    captured against, or a fixed older version if your load order uses one.
@@ -370,7 +370,7 @@ Ruled since the plan was written:
   NVForever's own tweak settings at start-up (owner, 2026-11-24; #3535); a value the player
   stores in `NVForever.ini` still wins.
 - **The reported Stewie's Tweaks version is 945** (owner, 2026-11-24; #3665), with the live
-  Casino Rewards Fix run of [ext-version.md](../spec-notes/ext-version.md) §5.1 waived.
+  Casino Rewards Fix run of [ext-version.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/spec-notes/ext-version.md) §5.1 waived.
 
 ## 9. Risks
 

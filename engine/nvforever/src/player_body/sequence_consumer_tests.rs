@@ -200,7 +200,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         spawned_forms: vec![],
         shown: None,
         seen: None,
-        furniture: None,
+        furniture: None, t45_exit_clip: false, t45_exit_blend: None,
         since_attack: f32::INFINITY,
         attack_loop: None,
         wound_up: None,

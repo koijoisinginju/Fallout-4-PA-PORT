@@ -411,7 +411,7 @@ type CombatGate<'w> = (Option<Res<'w, crate::after_combat::AfterCombat>>, Option
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_menus(
     (mut containers, mut steals): (MessageReader<OpenContainer>, MessageReader<crate::pickpocket::OpenPickpocket>),
-    mut inventory: MessageReader<OpenInventory>,
+    (mut inventory, seat): (MessageReader<OpenInventory>, Option<Res<crate::furniture::PlayerSeat>>),
     mut barters: MessageReader<OpenBarter>,
     state: Res<State<PlayState>>,
     mut next: ResMut<NextState<PlayState>>,
@@ -430,7 +430,8 @@ pub(crate) fn open_menus(
     let steal = steals.read().last().copied();
     let container = containers.read().last().copied().or(steal.map(|s| OpenContainer { container: s.victim }));
     let barter = barters.read().last().copied();
-    let mut inv = inventory.read().count() > 0;
+    // Drain even on denial. Containers/barter and script locks are independent.
+    let mut inv = inventory.read().count() > 0 && !seat.is_some_and(|s| s.power_frame_transition);
     if inv && locks.is_some_and(|l| l.pipboy) {
         info!("menu: the inventory stays shut, a script has disabled the player's controls (Pip-Boy)");
         if let Some(mut s) = stats {

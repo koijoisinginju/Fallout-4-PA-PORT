@@ -3865,8 +3865,18 @@ impl<'a> Game<'a> {
         } else {
             base
         };
-        // RemoveScript's and SetScript's changes first.
-        self.base_script(base)
+        // The original F4PAPORT script has a literal SCRO for the plugin
+        // placement. Managed uses now drive Forward/Backward on the actual
+        // reference, including the original when parked in another cell.
+        let script = self.base_script(base)?;
+        if self.world.forms.get(base).is_some_and(|b| b.edid.as_deref() == Some("T45StockFrameProbe"))
+            && (self.world.peek(r).is_some_and(|s| s.f4pa_spawned)
+                || self.world.placed.by_edid("T45StockFrameRef") == Some(r))
+            && self.data.script_of_base(base) == Some(script)
+        {
+            return None;
+        }
+        Some(script)
     }
 
     /// The instance that `form.var` addresses: a quest's script or a reference's.

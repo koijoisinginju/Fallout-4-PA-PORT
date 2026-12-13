@@ -222,7 +222,7 @@ pub fn data_plugins(game: &GameInstall) -> Result<Vec<String>, InstallError> {
 /// (`meshes`, `textures` and the like), and an installer's (`fomod`, `optional`, `docs`).
 fn skip_plugin_dir(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.starts_with('.') || matches!(n.as_str(), "meshes" | "textures" | "sound" | "music" | "video" | "menus" | "interface" | "scripts" | "facegen" | "shaders" | "lodsettings" | "trees" | "materials" | "distantlod" | "lsdata" | "fomod" | "meta" | "optional" | "docs" | "source" | "__macosx" | "target")
+    n.starts_with('.') || crate::fo4_port::managed_mod_folder(name) || matches!(n.as_str(), "meshes" | "textures" | "sound" | "music" | "video" | "menus" | "interface" | "scripts" | "facegen" | "shaders" | "lodsettings" | "trees" | "materials" | "distantlod" | "lsdata" | "fomod" | "meta" | "optional" | "docs" | "source" | "__macosx" | "target")
 }
 
 /// Collect plugin files under `dir`. `depth` is how many folders are left to enter.

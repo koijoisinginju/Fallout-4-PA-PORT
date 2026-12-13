@@ -8,6 +8,8 @@
 
 use bevy::prelude::*;
 
+pub mod frame_input;
+
 /// The player activated a piece of furniture (its default activation).
 #[derive(Message, Clone, Copy, Debug)]
 pub struct UseFurniture {
@@ -43,13 +45,28 @@ pub struct PlayerSeat {
     /// without putting the player back beside the furniture (#5325). Set by the travel
     /// (`crate::phys`), taken by the holder.
     pub moved_away: bool,
+    /// A worn power frame uses a screen menu rather than lifting the physical device.
+    pub power_frame_worn: bool,
+    /// Independent from "on": worn armor permits free movement.
+    pub frame_input: frame_input::FrameInput,
+    /// Only during actual entry/exit. Do not queue a tap for after the clip.
+    pub power_frame_transition: bool,
+    /// Presentation data for grounded movement in power armor only.
+    pub power_frame_run_cap: Option<f32>,
+    /// (Last requested sneak posture, stationary transition playing).
+    pub power_frame_crouch: Option<(bool, bool)>,
+    /// Ordinary armor landing still owns ground locomotion.
+    pub power_frame_landing_hold: bool,
 }
 
 impl PlayerSeat {
     /// A travel put the player elsewhere: let go now, so the next physics step does not
     /// put the character back at the furniture's position in the place just left.
     pub fn travelled(&mut self) {
-        if self.hold.is_some() || self.on.is_some() {
+        self.power_frame_transition = false;
+        let carried = self.frame_input.owner().is_some();
+        self.frame_input.parked(None);
+        if carried || self.hold.is_some() || self.on.is_some() {
             self.hold = None;
             self.moved_away = true;
         }

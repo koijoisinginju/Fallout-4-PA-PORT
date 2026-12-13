@@ -5,7 +5,7 @@ Covers the statements the extender adds to the script language: `let` and `:=`, 
 `Begin Function {...}`, lambdas and inline expressions as arguments, and how `&&`/`||`
 bind.
 
-Filled for task G4 of the extender plan ([extender-core-tasks.md](../handoff/extender-core-tasks.md))
+Filled for task G4 of the extender plan ([extender-core-tasks.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/handoff/extender-core-tasks.md))
 from the GECK wiki export, as the source for A7 (the extender expression grammar).
 Everything the pages state is tagged `[documented: <page>]`; what they leave out is
 **open (to observe)**, to be settled by the GECK compile cases

@@ -2986,6 +2986,7 @@ fn keys(
     mut to_main: MessageWriter<crate::pause::MainMenuRequest>,
     mut exit: MessageWriter<AppExit>,
     (pip, mut inventory): (Option<ResMut<crate::pipboy::PipBoy>>, MessageWriter<crate::menu::OpenInventory>),
+    seat: Option<Res<crate::furniture::PlayerSeat>>,
 ) {
     use crate::bindings::Control;
     use crate::pipboy::Page;
@@ -3002,7 +3003,7 @@ fn keys(
         (Control::OpenQuests, Page::Data, Some(2)),
         (Control::OpenRadio, Page::Data, Some(4)),
     ];
-    if let Some(mut pip) = pip {
+    if let Some(mut pip) = pip.filter(|_| !seat.is_some_and(|s| s.power_frame_transition)) {
         if let Some(&(_, page, tab)) = PAGES.iter().find(|(c, _, _)| input.just_pressed(*c)) {
             let tab = tab.unwrap_or(pip.tabs[page.index()]);
             pip.open_at = Some((page, tab));

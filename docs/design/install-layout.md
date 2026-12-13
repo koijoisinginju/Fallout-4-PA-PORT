@@ -19,7 +19,7 @@ gigabytes and Documents is often synced (OneDrive).
 NVForever writes beside the executable only for player-requested upscaler
 downloads. **Download DLSS…** stages and installs NVIDIA's files in
 `<program>\dlss\`, or in `NVF_DLSS_DIR` if set
-([DLSS download](dlss-upscaling.md#download-2250)). The Windows launcher's
+([DLSS download](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/dlss-upscaling.md#download-2250)). The Windows launcher's
 **Download AMD FSR SDK…** stages and installs the verified Vulkan pair in
 `<program>\ffx\` after the player accepts AMD's license
 ([owner decision 2026-12-01, #5046](https://github.com/LootJunkieAzza/NVForever/pull/5046)).
@@ -32,7 +32,7 @@ settings, saves and load order, so playing either game never changes the other.
 
 Original saves are read on explicit import only, never written
 ([owner decision 2026-12-01, #4984](https://github.com/LootJunkieAzza/NVForever/pull/4984)
-and [save and load](save-load.md#62-import-original-game-saves)). NVForever leaves the
+and [save and load](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/design/save-load.md#62-import-original-game-saves)). NVForever leaves the
 original INIs alone. A start from Mod Organizer 2 reads the original `plugins.txt` path,
 where MO2's hook shows the program its profile's list (next section).
 

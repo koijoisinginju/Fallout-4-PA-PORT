@@ -3,7 +3,7 @@
 Covers function scripts (`Begin Function {...}`), calling them, their return value, the
 calling script and lambdas.
 
-Filled for task G4 of the extender plan ([extender-core-tasks.md](../handoff/extender-core-tasks.md))
+Filled for task G4 of the extender plan ([extender-core-tasks.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/handoff/extender-core-tasks.md))
 from the GECK wiki export. Everything the pages state is tagged `[documented: <page>]`;
 what they leave out is **open (to observe)**, to be settled by the GECK compile cases
 (tools/capture/ext-compile/, cases 15–19) or captures in the original game. The

@@ -245,6 +245,12 @@ pub(crate) fn finish_fade_moves(g: &mut Game) {
 /// Move `r` to `marker`'s cell and position plus `offset` (MoveTo and
 /// MoveToMarkerWithFade).
 pub(crate) fn move_ref(g: &mut Game, r: FormId, marker: FormId, offset: [f64; 3]) -> Result<(), String> {
+    if g.furniture_use(FormId::PLAYER_REF).is_some_and(|u| u.reference == r)
+        && (g.world.peek(r).is_some_and(|s| s.f4pa_spawned)
+            || g.world.placed.by_edid("T45StockFrameRef") == Some(r))
+    {
+        return Err("Exit the power armor before moving its frame.".into());
+    }
     let (cell, mut pos, mut rot) = place(g, marker)?;
     // Where the player was, for whoever follows them (`Game::bring_teammates`).
     let from = (r == FormId::PLAYER_REF).then(|| g.world.peek(r).map(|p| (p.cell, p.pos))).flatten();

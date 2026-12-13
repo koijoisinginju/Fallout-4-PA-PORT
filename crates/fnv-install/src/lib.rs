@@ -18,6 +18,7 @@
 //!
 //! Path containment is checked on canonicalized paths, case-insensitively on Windows.
 
+pub mod fo4_port;
 pub mod mo2;
 pub mod mod_order;
 pub mod plugins;
@@ -159,8 +160,19 @@ fn local_data_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|d| d.data_local_dir().join(name))
 }
 
+/// A staged portable launcher/game pair uses its own profile. The marker path
+/// has no configurable content; NVFOREVER_HOME can select a separate profile.
+fn portable_home() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    if !bin.join("F4PAPORT-Portable.txt").is_file() {
+        return None;
+    }
+    Some(bin.parent()?.join("profiles").join("user"))
+}
+
 fn home_env_set() -> bool {
-    std::env::var_os(HOME_ENV).is_some_and(|s| !s.is_empty())
+    std::env::var_os(HOME_ENV).is_some_and(|s| !s.is_empty()) || portable_home().is_some()
 }
 
 impl EngineHome {
@@ -170,6 +182,9 @@ impl EngineHome {
     pub fn default_root() -> Option<PathBuf> {
         if let Some(h) = std::env::var_os(HOME_ENV).filter(|s| !s.is_empty()) {
             return Some(PathBuf::from(h));
+        }
+        if let Some(home) = portable_home() {
+            return Some(home);
         }
         if cfg!(windows) {
             directories::UserDirs::new().and_then(|u| u.document_dir().map(|d| d.join("My Games").join("NVForever")))

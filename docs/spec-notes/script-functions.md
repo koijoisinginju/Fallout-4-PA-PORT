@@ -246,7 +246,7 @@ The wiki's argument types are free-form (`0/1`, `x/y/z`, `StatName`, `baseform`,
 
 - ~~Parameter encodings beyond `r`/`n` (`z`, `Z`, `G`, raw codes); the trailing bytes of
   `ShowMessage`; the meaning of the `Set` target letters (§3.2).~~ Resolved 2026-10-09 in
-  [scripts.md](scripts.md) §2.4–2.5: `z` = f64 literal, `G` = global, `Z` = an axis
+  [scripts.md](https://github.com/LootJunkieAzza/NVForever/blob/a7f5fb5285e0f3163f8e45390462294e01ad24b8/docs/spec-notes/scripts.md) §2.4–2.5: `z` = f64 literal, `G` = global, `Z` = an axis
   letter as a parameter and a reference value in expressions, raw codes = enumerated u16
   or strings, depending on the function (encodings are per parameter, listed in
   `crates/fnv-script/data/encodings.json`); ShowMessage's trailing bytes = format

@@ -1362,6 +1362,12 @@ pub struct SpawnedActor {
 /// part's shapes, skinned to the skeleton or hung from their bone. Caps and
 /// `hidden_shapes` are not spawned.
 pub fn spawn_actor(commands: &mut Commands, parent: Entity, transform: Transform, skel: &PreparedSkeleton, parts: &[PartUse]) -> SpawnedActor {
+    spawn_actor_with_rigid_basis(commands, parent, transform, skel, parts, None)
+}
+
+/// Limit attachment rebasing to the caller's alternate player rig; ordinary actors
+/// and first-person parts keep their existing attachment path.
+pub fn spawn_actor_with_rigid_basis(commands: &mut Commands, parent: Entity, transform: Transform, skel: &PreparedSkeleton, parts: &[PartUse], stock: Option<(&PreparedSkeleton, bool)>) -> SpawnedActor {
     let nodes: Vec<Entity> = skel
         .locals
         .iter()
@@ -1373,7 +1379,7 @@ pub fn spawn_actor(commands: &mut Commands, parent: Entity, transform: Transform
         commands.entity(nodes[p.unwrap_or(0)]).add_child(nodes[i]);
     }
     let mut out = SpawnedActor { root: nodes[0], nodes, drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new() };
-    spawn_parts(commands, skel, parts, &mut out);
+    spawn_parts_with_rigid_basis(commands, skel, parts, &mut out, stock);
     out
 }
 
@@ -1489,13 +1495,35 @@ pub struct LimbShape {
 }
 
 pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[PartUse], out: &mut SpawnedActor) {
+    spawn_parts_with_rigid_basis(commands, skel, parts, out, None);
+}
+
+/// Classify the original rigid face and wrist attachments in the stock bind
+/// basis, then re-express them once for the active power-armor rig.
+pub fn rebased_rigid_frame(skel: &PreparedSkeleton, b: usize, part: &PreparedPart, stock: Option<(&PreparedSkeleton, bool)>) -> Affine3A {
+    let name = part.attach_bone();
+    if matches!(name, DEFAULT_RIGID_BONE | "Bip01 L ForeTwist") {
+        if let Some((stock, follow_worn_joints)) = stock {
+            if let Some(&s) = stock.by_name.get(name) {
+                let mut change = skel.bind_world[b].inverse() * stock.bind_world[s];
+                if follow_worn_joints {
+                    change.translation = Vec3A::ZERO;
+                }
+                return change * rigid_part_frame(stock, s, part);
+            }
+        }
+    }
+    rigid_part_frame(skel, b, part)
+}
+
+fn spawn_parts_with_rigid_basis(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[PartUse], out: &mut SpawnedActor, stock: Option<(&PreparedSkeleton, bool)>) {
     let nodes = out.nodes.clone();
     // The part nodes spawned so far ([`creature_rigid_chain`]), by part and the way down
     // to them, so that a part's shapes under one node share it.
     let mut chains: HashMap<(usize, Vec<Option<String>>), Entity> = HashMap::new();
     for (pi, u) in parts.iter().enumerate() {
         let bone = skel.by_name.get(u.part.attach_bone()).copied();
-        let rigid_frame = bone.filter(|_| !u.by_ancestor).map(|b| rigid_part_frame(skel, b, &u.part));
+        let rigid_frame = bone.filter(|_| !u.by_ancestor).map(|b| rebased_rigid_frame(skel, b, &u.part, stock));
         for (i, s) in u.part.shapes.iter().enumerate() {
             if s.name.as_ref().is_some_and(|n| u.hidden_shapes.iter().any(|h| h.eq_ignore_ascii_case(n))) {
                 continue;
@@ -1752,6 +1780,46 @@ mod tests {
             app.world_mut().flush();
             app.update();
             check(app.world(), &spawned, &spawned.drawn[3..]);
+        }
+    }
+
+    #[test]
+    fn adapted_attachments_keep_stock_face_and_wrist_orientation() {
+        for anchor in [DEFAULT_RIGID_BONE, "Bip01 L ForeTwist"] {
+            let mut stock = rotated_head();
+            stock.names[1] = Some(anchor.into());
+            stock.by_name = HashMap::from([(anchor.into(), 1)]);
+            let mut adapted = stock.clone();
+            let base = stock.locals[1];
+            adapted.locals[1] = base.with_rotation(
+                base.rotation * Quat::from_rotation_z(0.06),
+            );
+            adapted.bind_world[1] = adapted.locals[1].compute_affine();
+            let part = PreparedPart {
+                prn: Some(anchor.into()),
+                root: if anchor == DEFAULT_RIGID_BONE {
+                    Affine3A::from_mat3(Mat3::from(stock.bind_world[1].matrix3).inverse())
+                } else {
+                    Affine3A::from_translation(Vec3::new(1., 2., 3.))
+                },
+                shapes: vec![head_shape(vec![[-3., -2., 8.], [3., 2., 16.]])],
+                ..Default::default()
+            };
+            let vanilla = rigid_part_frame(&adapted, 1, &part);
+            assert_eq!(rebased_rigid_frame(&adapted, 1, &part, None), vanilla);
+            // Simulate a new bind axis plus a worn joint offset. The transition
+            // preserves the complete stock placement; worn follows its new joint.
+            adapted.bind_world[1].translation += Vec3A::new(0., 1., 3.);
+            let wanted = stock.bind_world[1] * rigid_part_frame(&stock, 1, &part);
+            for worn in [false, true] {
+                let actual = adapted.bind_world[1] * rebased_rigid_frame(&adapted, 1, &part, Some((&stock, worn)));
+                let offset = if worn {
+                    Vec3::from(adapted.bind_world[1].translation - stock.bind_world[1].translation)
+                } else { Vec3::ZERO };
+                for point in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+                    assert!((wanted.transform_point3(point) + offset).distance(actual.transform_point3(point)) < 0.001);
+                }
+            }
         }
     }
 

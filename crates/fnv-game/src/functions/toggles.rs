@@ -38,6 +38,8 @@ pub enum Toggle {
     /// xNVSE's Con_TFIK (ToggleFootIK): feet placed on the ground, as the settings page
     /// switches them.
     FootIk,
+    /// Local F4PAPORT diagnostic: hide only the mechanical render draw.
+    F4paFrame,
     /// `tlik`: actors turn their heads to look at others (head tracking, as the settings
     /// page switches it).
     LookIk,

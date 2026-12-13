@@ -835,7 +835,7 @@ fn setup_screen(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 
 /// The Pip-Boy is up while the player's inventory is open, and in first person (on the
 /// arm; the screen menu leaves the view alone).
-fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, seat: Option<Res<crate::furniture::PlayerSeat>>) {
     if pip.manual_pose { return; }
     let inventory = active.0.as_ref().is_some_and(|m| m.mode == Mode::Inventory);
     if inventory && !matches!(pip.phase, Phase::Raising | Phase::Up) {
@@ -849,7 +849,7 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
                 pip.page = page;
                 pip.tabs[page.index()] = tab;
             }
-            pip.frame = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
+            pip.frame = frame_for(seat.as_deref().is_some_and(|s| s.power_frame_worn) || !use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
             info!("pipboy: frame {:?}", pip.frame);
             if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
@@ -883,11 +883,11 @@ pub fn keeps_view(pip: &PipBoy, control: &PlayerControl) -> bool {
 /// (ITEMS > Apparel): to the screen menu, the view goes back to what it was and the arm
 /// is gone; to a warm device, the arm is up at once. A cold device raises from the
 /// bottom so the hidden hold can precede it [design: nvforever/pipboy_arm.rs, #1803].
-fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>) {
+fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, seat: Option<Res<crate::furniture::PlayerSeat>>) {
     if pip.phase != Phase::Up {
         return;
     }
-    let want = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
+    let want = frame_for(seat.as_deref().is_some_and(|s| s.power_frame_worn) || !use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
     if want == pip.frame {
         return;
     }

@@ -178,11 +178,31 @@ pub fn stale_staging(cache: &Path, current: &str) -> Vec<PathBuf> {
     rd.flatten().filter(|e| !news::is_newer(&e.file_name().to_string_lossy(), current)).map(|e| e.path()).collect()
 }
 
+/// Stock releases do not contain this fork's engine, launcher or matching receipt.
+/// Either marker protects a portable install, even if one file has been damaged.
+/// Do not treat permission or I/O errors as evidence that a folder is stock.
+fn stock_channel(dir: &Path) -> Result<(), String> {
+    for name in ["F4PAPORT-Portable.txt", "F4PAPORT-runtime-pair-v2.txt"] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err("F4PAPORT: build the next fork version in a new folder. See the project README.md.".into()),
+            Err(e) => return Err(format!("Cannot establish the update channel: {e}")),
+        }
+    }
+    Ok(())
+}
+
+pub fn running_channel() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    stock_channel(exe.parent().ok_or("the launcher's folder is unknown")?)
+}
+
 /// Whether the launcher in `dir` runs from a release folder the updater may change: not a
 /// build of a source checkout (that one updates with git), the game program beside it,
 /// and not inside the game's folder (`game`, the one the INI names) or the original game's
 /// user folder ([`guard_write`]).
 pub fn check_install(dir: &Path, game: Option<&GameInstall>) -> Result<(), String> {
+    stock_channel(dir)?;
     if game.is_some_and(|g| g.contains(dir)) {
         return Err("NVForever is unpacked inside the game folder, which it never writes to: move it to a folder of its own to update it.".into());
     }
@@ -534,6 +554,7 @@ fn stage(install: &Path, payload: &Path, plan: &Plan) -> Result<Journal, String>
 /// Every new file is already whole, so a phase 2 cut short (the window closed, the power lost)
 /// is finished by the next start ([`resume_interrupted`]) rather than undone.
 fn commit(install: &Path, journal: &Journal, game: Option<&GameInstall>) -> Result<(), String> {
+    stock_channel(install)?;
     for p in [manifest_path(install), journal_path(install)] {
         guard_write(&p, game).map_err(|e| e.to_string())?;
     }
@@ -576,6 +597,7 @@ fn commit(install: &Path, journal: &Journal, game: Option<&GameInstall>) -> Resu
 /// `plan.backup` is kept under `update/previous/`. Nothing is written inside the game folder
 /// (`game`, the one the INI names) or the original game's user folder.
 pub fn apply(install: &Path, payload: &Path, plan: &Plan, game: Option<&GameInstall>) -> Result<(), String> {
+    stock_channel(install)?;
     guard_plan(install, plan, game)?;
     let journal = stage(install, payload, plan)?;
     commit(install, &journal, game).map_err(|e| format!("the update stopped part-way ({e}); start the launcher again and it finishes it"))?;
@@ -649,6 +671,7 @@ fn same_rel(a: &Path, b: &Path) -> bool {
 /// finished, if it finished one: the install then holds that release, not the running one, so
 /// the caller stops and the launcher restarts into it.
 fn finish_pending(install: &Path, game: Option<&GameInstall>) -> Result<Option<String>, String> {
+    stock_channel(install)?;
     match pending_journal(install, game) {
         None => Ok(None),
         Some(Ok(j)) => commit(install, &j, game)
@@ -665,6 +688,7 @@ fn finish_pending(install: &Path, game: Option<&GameInstall>) -> Result<Option<S
 /// the leftovers of a swap cut short before its renames (`*.nvf-new`) and the old running
 /// program moved aside (`*.nvf-old`) are removed.
 pub fn resume_interrupted(install: &Path, game: Option<&GameInstall>) -> Option<Result<String, String>> {
+    stock_channel(install).ok()?;
     match pending_journal(install, game) {
         Some(Ok(j)) => Some(commit(install, &j, game).map(|()| j.version.clone())),
         Some(Err(e)) => Some(Err(e)),
@@ -726,6 +750,7 @@ pub struct Ready {
 /// Download (unless a checked copy is already staged), check and unpack `latest` into the
 /// cache. Nothing in the install changes.
 pub fn prepare(latest: &Latest, cache: &Path, game: Option<&GameInstall>, send: &dyn Fn(Msg), cancel: &AtomicBool) -> Result<Ready, String> {
+    running_channel()?;
     send(Msg::Phase(Phase::Checking));
     let target = target().ok_or("the releases have no archive for this system")?;
     let (asset, kind) = choose_asset(&latest.assets, &latest.tag, target).ok_or_else(|| format!("v{} has no archive for {target}", latest.version))?;
@@ -816,6 +841,32 @@ pub fn restart(install: &Path, why: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_fork_refuses_upstream_before_resume_or_replacement() {
+        let dir = tmp("paired-fork");
+        put(&dir.join(&programs()[0]), "original");
+        assert!(check_install(&dir, None).is_ok());
+        let ready = Ready {
+            version: "1.0.0".into(), payload: dir.join("unused"), files: vec![], staging: dir.join("unused"),
+        };
+        for marker in ["F4PAPORT-Portable.txt", "F4PAPORT-runtime-pair-v2.txt"] {
+            put(&dir.join(marker), "");
+            // Even a leftover journal must never be processed in a fork.
+            put(&journal_path(&dir), "do-not-read");
+            put(&dir.join("sentinel.nvf-new"), "keep");
+            assert!(check_install(&dir, None).unwrap_err().contains("F4PAPORT"));
+            assert!(resume_interrupted(&dir, None).is_none());
+            assert!(install(&dir, &ready, "0.9.0", None).unwrap_err().contains("F4PAPORT"));
+            assert!(roll_back(&dir, "0.9.0", None).unwrap_err().contains("F4PAPORT"));
+            assert_eq!(read(&journal_path(&dir)), "do-not-read");
+            assert_eq!(read(&dir.join("sentinel.nvf-new")), "keep");
+            assert_eq!(read(&dir.join(&programs()[0])), "original");
+            fs::remove_file(dir.join(marker)).unwrap();
+        }
+        assert!(check_install(&dir, None).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvf-launcher-update-{name}-{}", std::process::id()));

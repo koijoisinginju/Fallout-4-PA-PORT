@@ -246,6 +246,10 @@ pub struct RefState {
     /// given collision as a dropped item (#2186).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub shot: bool,
+    /// Ownership, not a model test. Old saves, regular PlaceAtMe, and every
+    /// plugin placement are deliberately NOT removable by the frame command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub f4pa_spawned: bool,
 }
 
 impl RefState {
@@ -1160,6 +1164,7 @@ impl<'a> World<'a> {
             made_at: None,
             made_rot: None,
             shot: false,
+            f4pa_spawned: false,
             outfitted: false,
         })
     }
@@ -1908,6 +1913,7 @@ impl<'a> World<'a> {
                     made_at: None,
                     made_rot: None,
                     shot: false,
+                    f4pa_spawned: false,
                 },
             );
             self.note_dynamic_touch(id, Some(item));
@@ -2799,6 +2805,7 @@ impl<'a> World<'a> {
                 made_at: Some((cell, pos)),
                 made_rot: Some(rot),
                 shot: false,
+                f4pa_spawned: false,
             },
         );
         self.note_dynamic_touch(id, Some(base));
@@ -3231,6 +3238,47 @@ impl<'a> World<'a> {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn power_frames_keep_distinct_ownership_and_parked_poses_across_saves() {
+    let mut forms = FormStore::default();
+    let base = FormId(0x0100_0801);
+    forms.sigs.insert(base, *b"FURN");
+    let refs = RefTable::default();
+    let mut w = World::new(&forms, &refs, SimConfig::default());
+    let cell = Some(FormId(0x000D_AC3B));
+    let a = w.place(base, cell, [1., 2., 3.], [0.; 3], 1).unwrap();
+    let b = w.place(base, cell, [30., 40., 5.], [0.; 3], 1).unwrap();
+    let ordinary = w.place(base, cell, [70., 80., 9.], [0.; 3], 1).unwrap();
+    for id in [a, b] {
+        w.get(id).unwrap().f4pa_spawned = true;
+    }
+    let parked = w.get(a).unwrap();
+    parked.pos = [150., 170., 4.];
+    parked.rot[2] = 1.5;
+    // Ordinary references and older saves carry no ownership field.
+    let legacy = serde_json::to_value(w.peek(ordinary).unwrap()).unwrap();
+    assert!(legacy.get("f4pa_spawned").is_none());
+    assert!(!serde_json::from_value::<RefState>(legacy).unwrap().f4pa_spawned);
+    let bytes = serde_json::to_vec(&w.snapshot()).unwrap();
+    let snapshot: Snapshot = serde_json::from_slice(&bytes).unwrap();
+    let mut loaded = World::restore(&forms, &refs, &snapshot).unwrap();
+    assert_ne!(loaded.created_epoch(), w.created_epoch());
+    assert!(loaded.peek(a).unwrap().f4pa_spawned);
+    assert_eq!(loaded.peek(a).unwrap().pos, [150., 170., 4.]);
+    assert_eq!(loaded.peek(a).unwrap().rot[2], 1.5);
+    assert_eq!(loaded.peek(a).unwrap().cell, cell);
+    assert_eq!(loaded.peek(b).unwrap().pos, [30., 40., 5.]);
+    assert!(!loaded.peek(ordinary).unwrap().f4pa_spawned);
+    loaded.set_deleted(a, true).unwrap();
+    let after = loaded.snapshot();
+    assert_eq!(after.deleted_created.get(&a), Some(&base));
+    let again = World::restore(&forms, &refs, &after).unwrap();
+    assert!(!again.non_actor_created().any(|(id, _)| id == a));
+    assert!(again.peek(b).unwrap().f4pa_spawned);
+    assert!(!again.peek(ordinary).unwrap().f4pa_spawned);
 }
 
 #[cfg(test)]

@@ -148,6 +148,7 @@ path = "examples/dialogue_model_capture.rs"
 required-features = ["dialogue-model-capture"]
 
 [features]
+f4paport-source-qa = ["fnv-install/f4paport-source-qa"]
 dialogue-model-capture = ["nvf-play/test-fixtures"]
 default = ["intro-video"]
 # The intro film before a new game (nvf-play's `intro-video`: a GPL-3.0-or-later decoder,

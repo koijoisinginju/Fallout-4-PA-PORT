@@ -56,6 +56,12 @@ impl Start {
     }
 }
 
+/// With the port enabled, use only the compiled game beside this launcher.
+pub fn port_game() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok()?.parent()?.join(GAME_EXE);
+    beside.is_file().then_some(beside)
+}
+
 /// The game program: `[Launcher] Exe` of the INI when it is a file, else the one beside the
 /// launcher (a release archive has both), else a build of this checkout (developers).
 pub fn find_game(configured: Option<&Path>) -> Option<PathBuf> {
@@ -75,15 +81,42 @@ pub fn find_game(configured: Option<&Path>) -> Option<PathBuf> {
 /// Start `exe` with `start`'s arguments, in its own folder (it finds `schemas/` beside itself).
 /// `mod_layers` are the enabled mod folders, lowest priority first. The game does not
 /// read `mod-order.txt`; these arguments are that list.
-pub fn spawn(exe: &Path, start: &Start, mod_layers: &[PathBuf]) -> std::io::Result<Child> {
+pub fn spawn(exe: &Path, start: &Start, mod_layers: &[PathBuf], home: Option<&Path>,
+    expected_manifest: Option<&str>) -> std::io::Result<Child> {
     let mut c = Command::new(exe);
     c.args(start.args());
+    let key = fnv_install::fo4_port::EXPECTED_MANIFEST;
+    c.env_remove(key);
+    if let Some(expected) = expected_manifest {
+        c.env(key,expected);
+        // Use the saved profile paths. An inherited empty development override
+        // is still a value to clap. Never alter the parent or system environment.
+        c.env_remove("NVFOREVER_DATA");
+    }
+    // Only allow these exact sound switches through, never arbitrary arguments.
+    let qa = home.is_some_and(|h|
+        fnv_install::fo4_port::source_contract::activation::presenter_ready_for_qa(h).is_some());
+    if !qa && expected_manifest.is_some() {
+        for key in ["NVF_F4PAPORT_QA_PROFILE","NVF_F4PAPORT_QA_TOKEN"] { c.env_remove(key); }
+    }
+    if !matches!(start, Start::Explorer) {
+        for flag in ["--no-sound", "--no-music", "--no-voice"] {
+            if qa || std::env::args_os().skip(1).any(|a| a == flag) { c.arg(flag); }
+        }
+    }
     for layer in mod_layers {
         c.arg("--mod-layer");
         c.arg(layer);
     }
     if let Some(dir) = exe.parent() {
         c.current_dir(dir);
+        let ffmpeg = dir.join(fnv_install::fo4_port::TOOL_BUNDLE).join("ffmpeg");
+        if ffmpeg.join("ffmpeg.exe").is_file() {
+            let current = std::env::var_os("PATH").unwrap_or_default();
+            if let Ok(paths) = std::env::join_paths(std::iter::once(ffmpeg).chain(std::env::split_paths(&current))) {
+                c.env("PATH", paths);
+            }
+        }
     }
     c.spawn()
 }

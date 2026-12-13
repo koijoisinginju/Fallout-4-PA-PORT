@@ -1,0 +1,501 @@
+{
+  "commit": "a7f5fb5285e0f3163f8e45390462294e01ad24b8",
+  "files": {
+    "crates/fnv-inflate/tests/data/mixed.bin": {
+      "sha256": "54bb6c8369cc9faf9fd301098c925e003b3800fd45a32061b9ae05b49173570d",
+      "size": 65000
+    },
+    "crates/fnv-inflate/tests/data/mixed.l0.zlib": {
+      "sha256": "c1beae5600ae8a8921aadb98717ca0a0ba38244a4b7367930433ab95ff398fd3",
+      "size": 65011
+    },
+    "crates/fnv-inflate/tests/data/mixed.l1.zlib": {
+      "sha256": "f56fe49cb6c9dc7309f81aba5b5d5a882d96da52769dc67c5253ac3aa341fd93",
+      "size": 18484
+    },
+    "crates/fnv-inflate/tests/data/mixed.l6.zlib": {
+      "sha256": "74397f02b81ccfd7e80fa9da4c0ce2c8021d35dcfc65865aece98530fd6c95f0",
+      "size": 14555
+    },
+    "crates/fnv-inflate/tests/data/mixed.l9.zlib": {
+      "sha256": "b9842a04a3f3d13f7d7d0f47a0bce5758287b966a1cf93a650a9af205b02f237",
+      "size": 14108
+    },
+    "crates/fnv-inflate/tests/data/random.bin": {
+      "sha256": "f4fca428ef3d9ba0ee3f65eace2fe6159d52e868b7947d991f42057e39252fc6",
+      "size": 50000
+    },
+    "crates/fnv-inflate/tests/data/random.l0.zlib": {
+      "sha256": "8836b786b3958839ba5424dd3fcd97ec69ecbb962fa9c386d5d5d4498ee464b3",
+      "size": 50011
+    },
+    "crates/fnv-inflate/tests/data/random.l1.zlib": {
+      "sha256": "451ae46c0bfd6204fe88d8500a6fa5143a81550e991ee635bfb87adeb69c383d",
+      "size": 50026
+    },
+    "crates/fnv-inflate/tests/data/random.l6.zlib": {
+      "sha256": "0d029aef65c1f4ec7635d7e9087ecb3230ce19c5678747daece0ac077a963c53",
+      "size": 50026
+    },
+    "crates/fnv-inflate/tests/data/random.l9.zlib": {
+      "sha256": "ca9f57645bd3ca85e6fd0bf4600e593f5f0e4a8a26ac585bbc8c643d83c4ff6a",
+      "size": 50026
+    },
+    "crates/fnv-inflate/tests/data/text.bin": {
+      "sha256": "0dbd985f5b2d48644128521f2e986954e23aec1fc376903ab3168cea99ba0082",
+      "size": 247004
+    },
+    "crates/fnv-inflate/tests/data/text.l0.zlib": {
+      "sha256": "97c2d2d608581aa6b29baaf122eb6180985fe6d5ddffd7dfb7b3cbe84f6c2a19",
+      "size": 247035
+    },
+    "crates/fnv-inflate/tests/data/text.l1.zlib": {
+      "sha256": "27716a1741b955adf075cccb034ae1ffb00b08373c36db3ab241dcc7953b2893",
+      "size": 48650
+    },
+    "crates/fnv-inflate/tests/data/text.l6.zlib": {
+      "sha256": "4453e5ee9a4ca70c51c02ed07bfdac6fca6672234a973f8d54d4d8e7ef51c4b8",
+      "size": 33598
+    },
+    "crates/fnv-inflate/tests/data/text.l9.zlib": {
+      "sha256": "9f5c29a7315ce95ca7122b3726fa5d76be69f7544a9d0afb908496f663200010",
+      "size": 30915
+    },
+    "crates/nvf-launcher/assets/icon-64.png": {
+      "sha256": "5a5b512fbd6e601730f1276051998a38007bbd700775ed1f888fc94ae8925aae",
+      "size": 8384
+    },
+    "crates/nvf-launcher/assets/logo-256.png": {
+      "sha256": "6c44b08b60daed4e4388cebb287beee6866913b4b945ea050f6a6c28efefee35",
+      "size": 76961
+    },
+    "crates/nvf-launcher/assets/nvf-launcher.ico": {
+      "sha256": "be17fd0d9bee24f2f7aa5213d86e9acf1a795f703be9ae4baa2f2c8336a52be9",
+      "size": 270622
+    },
+    "engine/nvf-play/assets/dialogue/classic.png": {
+      "sha256": "8c84a4dffd64c6ef85a560a355da5c11d08db9ece1af4f5f1519a428c4561b46",
+      "size": 1337073
+    },
+    "engine/nvf-play/assets/fonts/RobotoCondensed[wght].ttf": {
+      "sha256": "dace262afcee68a5276f200d8026c57221735c0118ab5fda8c2c0d3dc409a8d0",
+      "size": 371616
+    },
+    "engine/nvforever/assets/icon.png": {
+      "sha256": "153ff9b25d47b9ef9ee64b2c8f079272fdf8470356c3a25c5b708ffdcda746c0",
+      "size": 66253
+    },
+    "engine/nvforever/assets/nvforever.ico": {
+      "sha256": "30311f484aae10e8d7359419a7b3366e50877d68ed35167397cdb1fb0d60eece",
+      "size": 110113
+    },
+    "engine/vendor/bevy_core_pipeline/src/tonemapping/luts/AgX-default_contrast.ktx2": {
+      "sha256": "02b6997abe327ae0fd9af9dbb1c1ef4c4e1eac81daf0fb9f5f2c35f2b2afcfcf",
+      "size": 17922
+    },
+    "engine/vendor/bevy_core_pipeline/src/tonemapping/luts/Blender_-11_12.ktx2": {
+      "sha256": "793bd0e2b75c1eff50f9836c967f98e4e20ea2ff5c6cf5b5d0b2e7412387d3c6",
+      "size": 308985
+    },
+    "engine/vendor/bevy_core_pipeline/src/tonemapping/luts/tony_mc_mapface.ktx2": {
+      "sha256": "0a680861d32a617095fad3ab5af9b7bdb80771d118b84a2483a12f9960e461fe",
+      "size": 354320
+    },
+    "engine/vendor/bevy_pbr/src/bluenoise/stbn.ktx2": {
+      "sha256": "8b7f0244828e3729868f2060e10f184663a3ca87b58e733cb7cf7aa86b168117",
+      "size": 1573092
+    },
+    "engine/vendor/bevy_pbr/src/environment_map/dfg.ktx2": {
+      "sha256": "3090e8136a63be266b635f4f3700c5b3daf93a1a9d288699577c1e0c7d194415",
+      "size": 13904
+    },
+    "engine/vendor/bevy_pbr/src/ltc/ltc.ktx2": {
+      "sha256": "9387e608cb925af0fa56739d0cc0cb674bddc226e45fe7f2065df722587d06e8",
+      "size": 46171
+    },
+    "engine/vendor/bevy_pbr/src/meshlet/meshlet_preview.png": {
+      "sha256": "ddb499393c1d0e41dcc52c24d0179d9e8d86bc7680d9ee10faee56ca676f7fa1",
+      "size": 183449
+    },
+    "engine/vendor/gilrs/SDL_GameControllerDB/mapping_guide.png": {
+      "sha256": "b9b01f2e527e68c272ad90d76a974c29f9b1da2c2dcb0cad0b6b8c7a62ce9cf8",
+      "size": 17509
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid_pass_ac567905.spv": {
+      "sha256": "634ef5b186f5623249bb1b6b6cc8248cddbbcb4b6b6ad32fb2ce49db4a1e6409",
+      "size": 37884
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_compute_inpainting_pyramid_pass_ad8f37f4.spv": {
+      "sha256": "39b342a018c500687f5ddbbabb4d4cac5e356fc74c175a6b43b797ef687d97d1",
+      "size": 39956
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_debug_view_pass_60130743.spv": {
+      "sha256": "b750fc85a8eb9b3d65a0b188fc0d9e6cb05606f320fbb30b41c64bb753695431",
+      "size": 14808
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_disocclusion_mask_pass_41b5a49a.spv": {
+      "sha256": "d5f7c4345ab79d1263fc8aa6d0fd33b758b0562088488221a83e7d77ce8ead9e",
+      "size": 10328
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_disocclusion_mask_pass_4e0fbaac.spv": {
+      "sha256": "aa7721ed44cbd9c6e3717e7e2904fe9e258514238c70bddab6704432f55bc7da",
+      "size": 10328
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field_pass_5c956add.spv": {
+      "sha256": "cf9bd07b2ee6fcf4210e391fc6b79d8a244cc17e5e5ea6e373bba7bc88bbbb0a",
+      "size": 13644
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_inpainting_pass_821ed5ba.spv": {
+      "sha256": "cf26512eb0fc2f05f5d8b520793d61fa5f0b07f96c23e99e4853fd3bec630a29",
+      "size": 11176
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_optical_flow_vector_field_pass_bd4038c5.spv": {
+      "sha256": "9a7aee281eb71823dbfa0604c6e7c8299c17321687007ce70d913acb4813ca5b",
+      "size": 13600
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_pass_ca95f19f.spv": {
+      "sha256": "c737ea1ce2e08a7cdba85fb17739c01c83a800c99ba67978a8c050251ec027e8",
+      "size": 17324
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_reconstruct_and_dilate_pass_194a1313.spv": {
+      "sha256": "17ab11b68fdb84a4479b0f5e1f497d2572b643ef31a1be708eb38205a8a4d76d",
+      "size": 5052
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_reconstruct_and_dilate_pass_655e4c82.spv": {
+      "sha256": "2997fe4a34290d8e227dad692676ba6633c928ce24bbd98ef467607c7d16fc9e",
+      "size": 4864
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_reconstruct_and_dilate_pass_665118fb.spv": {
+      "sha256": "b0f7c2ed924052d5f12bb16b879908d4437d6c4c08dabf13d4056ca181f64ae0",
+      "size": 5052
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_reconstruct_and_dilate_pass_dfde66eb.spv": {
+      "sha256": "6ad4bf775c88da9a74793192493ccc88198e9be8c1b6956ef873bd7a51d66c81",
+      "size": 4864
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth_pass_4118bd86.spv": {
+      "sha256": "2dbbe5c23b092b869adbcc202eee7683fe8916054ac23f6be03c99b29d4821d9",
+      "size": 3352
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth_pass_ca64f81d.spv": {
+      "sha256": "4fc1cd99e37bf0e5fa3d7419f3e4e482ffb76767af3eb0d55527c5d7c9733374",
+      "size": 3352
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/frameinterpolation/ffx_frameinterpolation_setup_pass_f29ca93d.spv": {
+      "sha256": "b648fbe72b6ae11cd31ff3ae0d0324bc112e24c7f929d8d7b5a0b0b57c1fa3b0",
+      "size": 2864
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_01dda0ba.spv": {
+      "sha256": "991bb10b4385b8ec19a794de2f03050402d267db3b46396bfcec5ec079fb8d13",
+      "size": 26424
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_08e5e695.spv": {
+      "sha256": "abd8bdd9d03b4f5d7d4ff74dc13f1a3750b41f05f524782da97762f58e87f008",
+      "size": 26348
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_091e1f6a.spv": {
+      "sha256": "11defb20a5c2a7bd45b1e75cf351d8931caa32014eb31e4495d850ba7eb870b5",
+      "size": 30024
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_0b5dc708.spv": {
+      "sha256": "be8ea290ddd1b609cd43ca53c0e8efc52e47f2f26f814ca0a378ae8b0d7c04ba",
+      "size": 29420
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_0e7bfb1a.spv": {
+      "sha256": "0cb604339c6963bfb0dccab98549c9f1bd3c7879f18c8a024909c4fec3f4092b",
+      "size": 26860
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_0e87ca12.spv": {
+      "sha256": "832c5ce54240f4adf70cf4841813806ced196db162fb1345bdb5cd7b4855e32f",
+      "size": 23400
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_0f440bd0.spv": {
+      "sha256": "4cbdef0ee80af451e949bfa9ea2123df6d273b83394f987075b2e4ea5c5cf52e",
+      "size": 29340
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_134ffe52.spv": {
+      "sha256": "2f773759a77173976f910865a3f4f729c373f772209a65afac4d6538d6a8c720",
+      "size": 27032
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_152371ec.spv": {
+      "sha256": "f713607f1e6303f112b2d9345bf05bf9b8c37c9a83277b608a0ed21bdd206e35",
+      "size": 23916
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_2031688e.spv": {
+      "sha256": "399bf8559f16c5dbc3ac2c368608d360c850e185b0c52d4a8bc27bf9253e5e32",
+      "size": 23340
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_28625914.spv": {
+      "sha256": "2d39806a0bcd860d168e183e1a086a4b19d0920b5e66d750aed150ac5d29cc16",
+      "size": 29416
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_2948cb13.spv": {
+      "sha256": "de7558765396e2493d25e880607c998c295770667fbcea73a988f4599c7edee8",
+      "size": 26332
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_2bd1be24.spv": {
+      "sha256": "320715dd22cbda42e0f25a43b1a6c655fe50ceaba6ede1a86b59ee3778784a01",
+      "size": 23912
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_3c8b72fb.spv": {
+      "sha256": "720c17bdeb5353b940a6132454e0f163e42cf5e39b61ea936bfc334ee4aa8881",
+      "size": 27156
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_3d34c1aa.spv": {
+      "sha256": "7acfff74e3fde2fc8f35c124484320c601e367026d9cf5444e4b31db10ab8032",
+      "size": 27152
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_510b83a5.spv": {
+      "sha256": "e64ca19a23ba0c4ae75c7ecc7725bb039883be09b65a63d98430c14dcdc6a265",
+      "size": 23992
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_5a1a43df.spv": {
+      "sha256": "c8271bd8d7550b9d8f38bf4eb388d8d8c8589890eec9d4c47831fc8d3908cb3f",
+      "size": 29296
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_5defb61e.spv": {
+      "sha256": "2de411396862b0ba929fbf44266e8ea31f294d04924d89e951c5672ac86c7394",
+      "size": 26920
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_5f1457a0.spv": {
+      "sha256": "be738f34fb137ddc94212e640800f872a3f9beb2a979aeb0a24b3059958ebe15",
+      "size": 26592
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_6037cbcb.spv": {
+      "sha256": "56f21679f42509d95f39da414e1c56f93ffe60175bf2fbad33f0d16c457acbbc",
+      "size": 26304
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_64b6d7e3.spv": {
+      "sha256": "e157c13d5db4d159589b34b5cb9ea873b8840ac43c57b3b31a4f593386d3fc53",
+      "size": 24116
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_6d5b728a.spv": {
+      "sha256": "205426f96a5fda01827230f517f20cd3a92b3c911d8540d8ce5ffefa47444f68",
+      "size": 26984
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_6e7762b4.spv": {
+      "sha256": "f97278fcfac1e209af963d5eecc1a1f9baa9d5e7ed8b355e69278218d8731e3b",
+      "size": 24040
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_702d107e.spv": {
+      "sha256": "6386da12f95c8c72949576c7b266aa89ee581a3ef717c942f385a29e77dab746",
+      "size": 29900
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_70f1e1b9.spv": {
+      "sha256": "097efdc7bf78315167ed73bdd2954d085c5eaef21bb5b7ba57610875d1dc1654",
+      "size": 26908
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_7699222d.spv": {
+      "sha256": "5c293f3a0973ca2ac795c931c78d894ebf30431af2906d6d7582efc6672d28a8",
+      "size": 27108
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_76f8bb56.spv": {
+      "sha256": "4a453028db988fdf4efc30507df6d241844ec1366d1922a40291b55261b570f0",
+      "size": 27028
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_7d4436f1.spv": {
+      "sha256": "73b560fe96d56bb7f538232997a013582598225812bbd0afa7ad9bfc1f5eacc1",
+      "size": 26456
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_7f49da97.spv": {
+      "sha256": "2e8ac646c3716470537229e461998cb21a9585d4b37e0ba056b11389a32caf76",
+      "size": 29540
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_829697ba.spv": {
+      "sha256": "354ee1711ba6f12cdc6b6e23efa047253141330fd22918fbcb0d1aed4891d73c",
+      "size": 23216
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_8a50a725.spv": {
+      "sha256": "488dd312c5e6a7f2a30779aa6dae3b3087c2ac2794f934b53692918fcfc089c9",
+      "size": 26468
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_90628e33.spv": {
+      "sha256": "93d8bd22e2de0cafe2af18673e4a3da0a4b345943a9250fd685e8b4d29922427",
+      "size": 23276
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_999ffb34.spv": {
+      "sha256": "ad5adcc4a9acf02d081ee8a82223be9b87187a76260deb74652d197e45613b74",
+      "size": 30036
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_9c5af017.spv": {
+      "sha256": "e1a088e2c5ac65a515d5ee51594e55b55e64cbf3325e64011461395873e6b1d1",
+      "size": 27232
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_9f5bb592.spv": {
+      "sha256": "3ea377af632582a940636a2881b0a214a7b5c0c25d6612cc1b6791824c1f6232",
+      "size": 26300
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_9f831ad6.spv": {
+      "sha256": "b2952ba9fc993913b8e64bda67dbc138492fc037f1c6d54b47d5f011d503cb3a",
+      "size": 26224
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_9ff98632.spv": {
+      "sha256": "908712668e6ac3ecce33aaefdea507b9efe6eed91dc0354e0049e2289878ef55",
+      "size": 26784
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_ab946a99.spv": {
+      "sha256": "20593811d556eafe75088ddb50b5ae2d8975f8e3aa2f5ce3d0c6daa07bfdd281",
+      "size": 23476
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_c0e738c1.spv": {
+      "sha256": "6261ccfdfbd8b4270adfe7e52bc14034a1043c028ecda92194bc1d0cfae67ed7",
+      "size": 30100
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_c208d15f.spv": {
+      "sha256": "7d5a2071ad252d7a2020c759ef40d07fe4d693c744266c0cf2bec71023bf0306",
+      "size": 26796
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_cc63f1ad.spv": {
+      "sha256": "cd2e2dc5ed2f58c3b6902a70aa878ffc764f2c9d605fa81121f7c26701389362",
+      "size": 26180
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_d5749892.spv": {
+      "sha256": "216281d080796b8973baf7e6a0225581b24eb5d750cfe03573a84a25ab495250",
+      "size": 29464
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_d869b0b3.spv": {
+      "sha256": "655faea536a3b8f62976e9df23a6f360966ef1cbf2cc2971842c5a63b3645820",
+      "size": 29912
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_d9bf6249.spv": {
+      "sha256": "3a7d3a9a45901bedf3233c3386423c40ec876162251fec12e1709123bb23b4af",
+      "size": 23352
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_e1042f6b.spv": {
+      "sha256": "2a0d4e609ecc89454569d9bfaf3ef792529f185e160c3ab8b4b8702066ec9d97",
+      "size": 26392
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_e78ddab0.spv": {
+      "sha256": "576e48b4f739440044e2a4f362712dd9dad7bee9f6f46efd9e004de736119bf0",
+      "size": 29976
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_ec4b3fc8.spv": {
+      "sha256": "6eaf51bc5743374530112bb8df8340d3c616e13171d055f18e5deab18ba70ee5",
+      "size": 24036
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass_f6535e1a.spv": {
+      "sha256": "31a640c6da04e4fb3c979320fdcc12f99582cdb5e29edc6c2a0d903283f24741",
+      "size": 26516
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_autogen_reactive_pass_413bef49.spv": {
+      "sha256": "8fe3993c5133aa8fb63cd59700aa59b82d9d7e1707a6d67c3bed48cde868da81",
+      "size": 4308
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_debug_view_pass_6d34165d.spv": {
+      "sha256": "c1f266f0454a2ef78d6c514e0ed94b674d0662c63533cf21e018f24a8a046aaf",
+      "size": 9916
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_luma_instability_pass_b23ee70a.spv": {
+      "sha256": "e38970c537bd4bbbf77be02ce251dcd26a619adb1160a26923f3b152f3aa9cc3",
+      "size": 6588
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid_pass_f00859b0.spv": {
+      "sha256": "728f256bb6c4941d2dafa0c47394842d46312f41f8a0d51c94198549d9d2801f",
+      "size": 43364
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid_pass_fe7fe0b2.spv": {
+      "sha256": "d6e7e5ab583ad0d23c43538039343d2675dcee0e17476960696cb17b74d403e8",
+      "size": 3740
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_23c90f5a.spv": {
+      "sha256": "87d45979bcf4c5a4fa40e9e9063025810440877cb1539c79dbd87a91d668c9f4",
+      "size": 7048
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_44b56687.spv": {
+      "sha256": "5cf9c5a6b347a26be97c0dce41425f343435a7d65d5ac62dc05a8c34d121b823",
+      "size": 6708
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_4838b10e.spv": {
+      "sha256": "ed249bdb5d3075f04bcc39832a75007394ce8a9ebfc6a5dbf2ad22a96661ac4a",
+      "size": 6784
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_636d4413.spv": {
+      "sha256": "ef3de86a0d29fe501e21f96a7e5eedf0b0d1363836cf2af2a41ee6441b9601b9",
+      "size": 6972
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_79194a07.spv": {
+      "sha256": "1009957e171baba76d2823af403b25c8e489654ba9b504b7936425fe43017610",
+      "size": 7048
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_ca03736a.spv": {
+      "sha256": "4fe88b1609aa94f5b036189406d39196e8921500f858b6384cad46a4d9272209",
+      "size": 6972
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_e57a12ac.spv": {
+      "sha256": "9814dfa682a14f525eff38867022377def7318f47c2e0d0e54afe2e4f60a6847",
+      "size": 6784
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass_f00ad501.spv": {
+      "sha256": "d4bbf2a6e4982cf8365bb9fca78617510c4a97a3368d1b7e2c5b85d52ba0e413",
+      "size": 6708
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity_pass_e1da6977.spv": {
+      "sha256": "b88b93935d8eaf662a99eaa8d3b28ef52a2c678d712fd2e537a8b732b6a4d684",
+      "size": 12912
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_rcas_pass_3fa3ee1d.spv": {
+      "sha256": "dcde1c30c866ecad863cd24d09608bfe43264e2facbba77cc35158f7c9b00d4f",
+      "size": 20496
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_shading_change_pass_5e3ed5e0.spv": {
+      "sha256": "518e82eaff5dd32d6bc2f1e5b204e34546f1d1e0aa7c0238beb7a310fb16abb4",
+      "size": 3580
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid_pass_b16c0a27.spv": {
+      "sha256": "dd4a674b2d6828283264f85540d54bb46f4bd58c4e5e6931d5a5555a6f123c6a",
+      "size": 3740
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid_pass_b63cd97e.spv": {
+      "sha256": "f1b8d9438773914b07886086d812f2593fea6633312a04ed4ef05223013025fc",
+      "size": 113440
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/opticalflow/ffx_opticalflow_compute_luminance_pyramid_pass_4ac39a02.spv": {
+      "sha256": "59b31811cad7f14b4f22fed4ff935f293c34e9542f0edbf3dc24c0f2b701ad21",
+      "size": 11724
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/opticalflow/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_3fce86d7.spv": {
+      "sha256": "099ed513d29630d576ce386c5f26479be8760cd061d5c12d332c656fa74a45ae",
+      "size": 18548
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/opticalflow/ffx_opticalflow_compute_scd_divergence_pass_426aa7a7.spv": {
+      "sha256": "3532286d1c45ddc1f1a93359471cbf6c04b8d17906e0dc2c9073157e480f9297",
+      "size": 8644
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/opticalflow/ffx_opticalflow_filter_optical_flow_pass_v5_77051390.spv": {
+      "sha256": "716785efa457566207713c92cb4d0ae4d99477bcb0137014bddc6b95ece28465",
+      "size": 2264
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/opticalflow/ffx_opticalflow_generate_scd_histogram_pass_91874547.spv": {
+      "sha256": "77233bea0e0a7991cbb93195c2395bcc0c4e153f4a61ad6d5c4b93e787c5f2a1",
+      "size": 3636
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/opticalflow/ffx_opticalflow_prepare_luma_pass_ab6570d4.spv": {
+      "sha256": "3af326e3222b4e94f74569523148cee1c3717a626a6fdaadd053eb0b2bcef3cf",
+      "size": 3976
+    },
+    "engine/vendor/wgpu-ffx/wgpu-ffx-shaders-spv/src/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_155631e5.spv": {
+      "sha256": "537d22b4c4d920f0ec4e443123a74ca73999e8ca9e50bc71c3faf798641e79f7",
+      "size": 8768
+    },
+    "engine/vendor/winit/examples/data/cross.png": {
+      "sha256": "4db9fec917c6cb3196872073e4168d28c4f3e0ad04c5c41865407088abf279e4",
+      "size": 159
+    },
+    "engine/vendor/winit/examples/data/cross2.png": {
+      "sha256": "fbeeb71e5d6f24898017739d088acefb522d85108a6f1f96183e60e6b4b1f6e6",
+      "size": 129
+    },
+    "engine/vendor/winit/examples/data/gradient.png": {
+      "sha256": "8f80c21867a59959b84f9ced19ff3aba7bf4e1cf0e2c24dea2c8465c8705c7ca",
+      "size": 229
+    },
+    "engine/vendor/winit/examples/data/icon.png": {
+      "sha256": "4340d72fb8b5d95a10e3b2c02230f1060dff0950a137bd1d830c63dbc020dd45",
+      "size": 2950
+    },
+    "engine/vendor/winit/src/platform_impl/linux/x11/tests/xsettings.dat": {
+      "sha256": "26968fe327bd1b9617766cc73128812a582c6254eb9ed1d222bc0d0faea43aac",
+      "size": 6840
+    }
+  }
+}

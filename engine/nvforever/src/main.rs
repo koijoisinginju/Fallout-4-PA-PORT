@@ -1,4 +1,4 @@
-//! nvforever — the NVForever game binary. Started with no argument that chooses a world or
+//! nvforever вЂ” the NVForever game binary. Started with no argument that chooses a world or
 //! a mode (`MODE_ARGS`; e.g. double-clicked, or with `--data` and window or sound switches
 //! only) it is the game on its main menu, as `--play --menu`. `--explore`, or `--cell`,
 //! `--pos` and the other world arguments without `--play`, open the free-camera explorer:
@@ -138,6 +138,8 @@ mod handoff;
 mod distant_objects;
 mod full_detail;
 mod furniture;
+mod t45_wear;
+mod fo4_port;
 mod game_digest;
 mod graphics;
 mod grass;
@@ -394,7 +396,7 @@ struct Args {
     #[arg(long, default_value_t = 12.0)]
     hour: f32,
     /// Weather Editor ID or load-order FormID, kept for the whole run (default: the
-    /// weather system's rolls, docs/spec-notes/world.md §6; the parity lab's frames pin it).
+    /// weather system's rolls, docs/spec-notes/world.md В§6; the parity lab's frames pin it).
     #[arg(long)]
     weather: Option<String>,
     /// During play, fade to this weather Editor ID, hold it briefly, then fade back to --weather
@@ -480,7 +482,7 @@ struct Args {
     /// Put an image space modifier on the screen, by Editor ID or 0xFormID, for looking
     /// at one outside the scripts that play it: an animated one plays again and again, a
     /// second apart; with `@<seconds>` it is held at that time after its start
-    /// (docs/spec-notes/image-modifiers.md §6). Repeatable.
+    /// (docs/spec-notes/image-modifiers.md В§6). Repeatable.
     #[arg(long, value_name = "MODIFIER[@SECONDS]")]
     imod: Vec<String>,
     /// Play this image space modifier (Editor ID or 0xFormID) when the player dies, on
@@ -491,7 +493,7 @@ struct Args {
     /// 2026-10-26, once the first-person flicker was fixed; off from 2026-10-13 for their
     /// frame cost and that flicker). Runs without --play (screenshots, the parity lab)
     /// keep them off: the original game casts no sun shadows from the world
-    /// (docs/spec-notes/world.md §6, "Sun path and shadows").
+    /// (docs/spec-notes/world.md В§6, "Sun path and shadows").
     /// `--sun-shadows=performance` chooses the cheaper mode (shadow_rate.rs); a bare
     /// `--sun-shadows` or `=quality` the default one.
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "quality", require_equals = true)]
@@ -535,7 +537,7 @@ struct Args {
     #[arg(long, default_value_t = 1.0)]
     grass_density: f32,
     /// Factors on the ambient light and on the sun's light for grass, "ambient,sun"
-    /// (docs/spec-notes/grass.md §5).
+    /// (docs/spec-notes/grass.md В§5).
     #[arg(long, default_value = "1.3,0.25")]
     grass_light: String,
     /// Edge of the squares that each get one candidate plant per grass type, in game units
@@ -543,7 +545,7 @@ struct Args {
     #[arg(long, default_value_t = 80.0)]
     grass_min_size: f32,
     /// World units per terrain texture repeat (the game's is 256 [observed;
-    /// docs/spec-notes/world.md §3 "Texture repeat"]).
+    /// docs/spec-notes/world.md В§3 "Texture repeat"]).
     #[arg(long, default_value_t = 256.0)]
     terrain_tile: f32,
     /// Draw and collide the landscape on its stored triangles, not smoothed (#2149,
@@ -572,7 +574,7 @@ struct Args {
     #[cfg_attr(any(target_os = "android", test), arg(default_value_if("android_player_start", "true", "borderless")))]
     window: window_mode::WindowChoice,
     /// The game's field-of-view setting in degrees (fDefaultFOV, default 75): the horizontal
-    /// angle at 4:3; other aspects keep its vertical angle, so 16:9 is wider (75 → 91.3°
+    /// angle at 4:3; other aspects keep its vertical angle, so 16:9 is wider (75 в†’ 91.3В°
     /// horizontal) [hypothesis; docs/spec-notes/camera.md].
     #[arg(long, default_value_t = 75.0)]
     fov: f32,
@@ -592,7 +594,7 @@ struct Args {
     /// With --screenshot: also write the lab's frame document (fnv.frame/1) here.
     #[arg(long, requires = "screenshot")]
     frame_json: Option<PathBuf>,
-    /// Multiplier on every light's brightness (LIGH colour × fade; 1 = as stored).
+    /// Multiplier on every light's brightness (LIGH colour Г— fade; 1 = as stored).
     #[arg(long, default_value_t = 1.0)]
     light_scale: f32,
     /// Test aid: fly forward at this speed (game units per second).
@@ -790,16 +792,16 @@ struct Args {
     #[arg(long)]
     no_facegen: bool,
     /// Tint NPCs' skin and shape their faces from their own FaceGen values alone, without
-    /// adding their race's, for comparisons (docs/spec-notes/actors.md §4.2, §4.3).
+    /// adding their race's, for comparisons (docs/spec-notes/actors.md В§4.2, В§4.3).
     #[arg(long)]
     no_race_facegen: bool,
     /// Test aid: draw the actors that are not enabled at the start of a game (they are
-    /// spawned hidden until a script enables them; docs/spec-notes/actors.md §11), e.g.
+    /// spawned hidden until a script enables them; docs/spec-notes/actors.md В§11), e.g.
     /// to look at Joe Cobb in the saloon.
     #[arg(long)]
     show_disabled_actors: bool,
     /// How NPCs are posed: the skeleton's idle clip in a loop (the default), or the
-    /// frozen bind pose (docs/spec-notes/actors.md §7).
+    /// frozen bind pose (docs/spec-notes/actors.md В§7).
     #[arg(long, value_enum, default_value_t = actors::ActorPose::Idle)]
     actor_pose: actors::ActorPose,
     /// Test aid with --actor-pose idle: hold every NPC at this clip time (seconds); with
@@ -808,19 +810,19 @@ struct Args {
     actor_pose_time: Option<f32>,
     /// Test aid: NPCs walk a fixed script along their forward axis at this speed (units
     /// per second): out, stop, turn, back, and a backward leg (docs/spec-notes/actors.md
-    /// §8.4). Needs --actor-pose idle.
+    /// В§8.4). Needs --actor-pose idle.
     #[arg(long)]
     actor_walk_test: Option<f32>,
     /// How NPCs' weapons are shown: holstered (the default), drawn, or not at all
-    /// (docs/spec-notes/actors.md §9). Needs --actor-pose idle.
+    /// (docs/spec-notes/actors.md В§9). Needs --actor-pose idle.
     #[arg(long, value_enum, default_value_t = weapons::WeaponMode::Holstered)]
     actor_weapons: weapons::WeaponMode,
     /// Test aid: armed NPCs draw and holster their weapon, each state held this many
-    /// seconds (docs/spec-notes/actors.md §9.4).
+    /// seconds (docs/spec-notes/actors.md В§9.4).
     #[arg(long)]
     actor_weapon_test: Option<f32>,
     /// Test aid: standing NPCs within this distance of the camera (game units) turn on
-    /// the spot to face it, playing their turn clips (docs/spec-notes/actors.md §8.9).
+    /// the spot to face it, playing their turn clips (docs/spec-notes/actors.md В§8.9).
     /// Needs --actor-pose idle; not for --npc-travel travellers.
     #[arg(long, conflicts_with = "actor_walk_test")]
     actor_turn_test: Option<f32>,
@@ -833,7 +835,7 @@ struct Args {
     auto_walk: f32,
     /// An NPC walks to a target over the navmesh: "ACTOR=TARGET", each a placed
     /// reference (Editor ID or FormID) or the target as "x,y,z" (repeatable;
-    /// docs/design/navmesh.md §5); "ACTOR@x,y,z=TARGET" sets the actor off from x,y,z
+    /// docs/design/navmesh.md В§5); "ACTOR@x,y,z=TARGET" sets the actor off from x,y,z
     /// in its own space.
     #[arg(long)]
     npc_travel: Vec<String>,
@@ -906,7 +908,7 @@ struct Args {
     /// NPCs that live by their AI packages: placed actors (Editor ID or FormID, comma
     /// separated or repeated), or `all` for every actor and creature of the cells
     /// loaded around the camera, choose their package by the hour and walk to where it
-    /// sends them (docs/design/actor-behaviour.md §5.4). Their clock starts at --hour
+    /// sends them (docs/design/actor-behaviour.md В§5.4). Their clock starts at --hour
     /// and runs at --time-scale, or at --npc-timescale when the sky stands still. With
     /// --play the choice uses the game's own state (quests, scripts), and `all` is the
     /// default (see --no-npc-packages).
@@ -1017,7 +1019,7 @@ struct Args {
     #[arg(long)]
     no_lip: bool,
     /// With --play: no blinking or eye movement on faces between lines
-    /// (docs/spec-notes/lipsync.md §5.3).
+    /// (docs/spec-notes/lipsync.md В§5.3).
     #[arg(long)]
     no_face_idle: bool,
     /// With --play: what an open menu holds (the dialogue screen, inventory, container,
@@ -1107,11 +1109,11 @@ struct Args {
     #[arg(long, requires = "play")]
     scope_3d: bool,
     /// Do not turn actors' heads to the player and to NPCs near them (head_look.rs,
-    /// docs/spec-notes/actors.md §12).
+    /// docs/spec-notes/actors.md В§12).
     #[arg(long)]
     no_head_tracking: bool,
     /// Do not put actors' feet on the ground under them (slopes, steps): the legs play
-    /// the animation as it is (foot_ik.rs, docs/spec-notes/actors.md §13).
+    /// the animation as it is (foot_ik.rs, docs/spec-notes/actors.md В§13).
     #[arg(long)]
     no_foot_ik: bool,
     /// Test aid without --play: the free camera stands in for the player, so actors near
@@ -1123,7 +1125,7 @@ struct Args {
     #[arg(long, allow_hyphen_values = true, conflicts_with = "no_head_tracking")]
     head_track_point: Option<String>,
     /// With --play: in a conversation, do not turn the actor to the player nor the
-    /// player's view to the actor (docs/design/dialogue-play.md §8).
+    /// player's view to the actor (docs/design/dialogue-play.md В§8).
     #[arg(long)]
     no_dialogue_look: bool,
     /// With --play: in a conversation, bring the view back onto the actor each time the
@@ -1136,7 +1138,7 @@ struct Args {
     #[arg(long, hide = true)]
     no_dialogue_recentre: bool,
     /// With --play: in a conversation, do not narrow the view onto the speaker nor blur
-    /// what is behind them (docs/design/dialogue-play.md §8.8).
+    /// what is behind them (docs/design/dialogue-play.md В§8.8).
     #[arg(long)]
     no_dialogue_zoom: bool,
 }
@@ -1486,7 +1488,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 archives.len(),
                 if listed { "are not ticked in the profile's archive list, so not mounted" } else { "cannot be mounted: the profile names no archive list" },
                 shown.join(", "),
-                if archives.len() > shown.len() { ", …" } else { "" }
+                if archives.len() > shown.len() { ", вЂ¦" } else { "" }
             );
         }
     }
@@ -1573,7 +1575,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // turned-off folder's plugin is not opened and the list order picks between two copies.
     let t0 = std::time::Instant::now();
     let mods_dir = mods.first().cloned().unwrap_or_default();
-    let launcher_layers: Vec<PathBuf> = if mo2.is_some() {
+    let mut launcher_layers: Vec<PathBuf> = if mo2.is_some() {
         Vec::new()
     } else if !args.mod_layers.is_empty() {
         args.mod_layers.clone()
@@ -1582,17 +1584,87 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     } else {
         Vec::new()
     };
+    // The launcher manages F4PAPORT; a stale plugin or test layer cannot opt in.
+    use fnv_install::fo4_port::{managed_mod_layer, PLUGIN};
+    args.plugins.retain(|p| !p.eq_ignore_ascii_case(PLUGIN) && !p.eq_ignore_ascii_case("T45CenteredCamera.esp"));
+    launcher_layers.retain(|p| !managed_mod_layer(p, &mods_dir)
+        && !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("T45 Centered Camera")));
+    let mut selected_source_layer = None;
+    let mut source_mount = None;
+    let mut source_renderer = None;
+    let requested = std::env::var_os(fnv_install::fo4_port::EXPECTED_MANIFEST);
+    if let Some(home) = fnv_install::EngineHome::user() {
+        match fnv_install::fo4_port::admit_source(&home.root, args.data()) {
+            Ok(None) => {}
+            Ok(Some((candidate,layer,guard))) => {
+                if mo2.is_some() || stock_benchmark {
+                    return fail("F4PAPORT requires the ordinary game profile.".into());
+                }
+                if requested.as_ref().is_some_and(|s| s.to_str() != Some(candidate.manifest_digest.as_str())) {
+                    return fail("F4PAPORT selection changed after Play. Start again.".into());
+                }
+                #[cfg(feature="f4paport-source-qa")]
+                if !args.no_sound || !args.no_music || !args.no_voice {
+                    return fail("F4PAPORT disposable QA requires --no-sound --no-music --no-voice.".into());
+                }
+                source_mount = Some(guard);
+                let observer = match player_body::f4paport_source_runtime::authorized_renderer(candidate, args.data()) {
+                    Ok(v) => v,
+                    Err(e) => return fail(format!("F4PAPORT Raider renderer: {e}")),
+                };
+                source_renderer = Some(observer);
+                launcher_layers.push(layer.clone());
+                args.plugins.push(PLUGIN.into());
+                selected_source_layer = Some(layer);
+            }
+            Err(e) => return fail(format!("F4PAPORT source: {e}. Turn the port off to continue.")),
+        }
+    }
+    if requested.is_some() && selected_source_layer.is_none() {
+        return fail("F4PAPORT profile no longer selected. Start again.".into());
+    }
+    if mo2.is_none() && !stock_benchmark && selected_source_layer.is_none() {
+        if let Err(e) = fo4_port::configure() {
+            return fail(format!("F4PAPORT cannot start: {e}. Run Prepare in the launcher or turn the port off."));
+        }
+        if let Some((_, package)) = fo4_port::active() {
+            let build = match fnv_install::fo4_port::verified_build_id(package) {
+                Ok(build) => build,
+                Err(e) => return fail(format!("F4PAPORT package identity could not be read: {e}")),
+            };
+            if !t45_wear::native_pilot_ready() {
+                return fail("F4PAPORT package has missing or invalid native pilot tracks. Run Prepare again.".to_owned());
+            }
+            eprintln!("F4PAPORT mounting build {build} from {}", package.display());
+            launcher_layers.push(package.clone());
+            args.plugins.push(PLUGIN.into());
+        }
+    }
     let opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
     } else if mo2.is_some() {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n))
     } else {
-        let layered = fnv_install::plugins::layered_plugin_files(&launcher_layers, mods_dir.is_dir().then_some(mods_dir.as_path()));
+        let mut layered = fnv_install::plugins::layered_plugin_files(&launcher_layers, mods_dir.is_dir().then_some(mods_dir.as_path()));
+        if let Some(package)=selected_source_layer.as_ref(){
+            layered.insert(PLUGIN.to_ascii_lowercase(),package.join(PLUGIN));
+        }else if let Some((_, package)) = fo4_port::active() {
+            layered.insert(PLUGIN.to_ascii_lowercase(), package.join(PLUGIN));
+        }
         let link_into = mods_dir.is_dir().then_some(mods_dir.as_path());
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_layered(args.data(), &layered, link_into, n))
     };
     pre_window.plugins = t0.elapsed().as_secs_f64();
     args.plugins = opened.plugins.iter().map(|p| p.name.clone()).collect();
+    if selected_source_layer.is_some() && !args.plugins.iter().any(|p|p.eq_ignore_ascii_case(PLUGIN)){
+        return fail("F4PAPORT /2 ESP not selected; nothing was launched.".into());
+    }
+    if let Some((_, package)) = fo4_port::active() {
+        if !args.plugins.iter().any(|p| p.eq_ignore_ascii_case(PLUGIN)) {
+            return fail("F4PAPORT plugin could not be loaded from the prepared package.".to_owned());
+        }
+        eprintln!("F4PAPORT loaded plugin from {}", package.join(PLUGIN).display());
+    }
     if let Some(exit) = benchmark.as_ref().and_then(|job| job.skip_if_missing_ttw(&args.plugins)) {
         return exit;
     }
@@ -1732,6 +1804,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         None => {
             let mut layers = launcher_layers.clone();
             layers.extend(overs.iter().cloned());
+            if let Some(package)=selected_source_layer.as_ref(){
+                layers.retain(|layer|layer!=package);
+                layers.push(package.clone());
+            }else if let Some((_, package)) = fo4_port::active() {
+                layers.retain(|layer| layer != package);
+                layers.push(package.clone()); // Prepared resources outrank optional local overlay packs.
+            }
             GameData::open_launcher_mods(args.data(), &mods_dir, &layers, &args.plugins, &args.nif_schema)
         }
     };
@@ -1740,6 +1819,28 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
+    if let Some(package)=selected_source_layer.as_ref().or_else(||fo4_port::active().map(|(_,p)|p)){
+        for relative in [
+            "meshes/T45StockProbe/T45StockFrame.nif",
+            "meshes/t45worn/f4paport-worn-native.nif",
+            "meshes/t45worn/f4paport-transition.nif",
+            "meshes/characters/_male/idleanims/nvft45pa/NVFT45Enter01.kf",
+            "meshes/characters/_male/idleanims/nvft45pa/NVFT45Exit01.kf",
+        ] {
+            let actual = game.vfs.loose_path(relative).and_then(|path| path.canonicalize().ok());
+            let expected = package.join(relative).canonicalize().ok();
+            if expected.is_none() || actual != expected {
+                return fail(format!("F4PAPORT VFS did not select the prepared {relative}. Run Prepare or disable the port."));
+            }
+            eprintln!("F4PAPORT VFS selected {relative}");
+        }
+    }
+    if let Some(guard)=source_mount {
+        if let Err(e)=guard.confirm() {return fail(format!("F4PAPORT mount: {e}"));}
+        eprintln!("F4PAPORT /2 admission and VFS confirmed");
+    }
+    // Once only, after the selected /2 package and its VFS mount have been validated.
+    furniture::frames::admit(args.play, source_renderer.is_some(), fo4_port::active().is_some());
     // A damaged archive stops the start (owner 2026-10-25): the player is told which one
     // and why, and no save or world loads with its assets missing. A file inside a
     // readable archive that fails later is only that file's error.
@@ -2109,6 +2210,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         handoff::before_gpu(file);
     }
     let mut app = App::new();
+    if let Some(observer) = source_renderer {
+        app.insert_resource(observer);
+    }
     // A command for an entity that is gone is logged, not fatal (stray_commands.rs).
     app.set_error_handler(stray_commands::handler);
     #[cfg(target_os = "android")]
@@ -2155,7 +2259,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // never mix the two; the page's row changes the next start's.
     let authored = settings::authored_after_ini(graphics.authored_materials, start_given.as_ref());
     nvf_assets::authored::set_enabled(authored);
-    // Physical PBR lighting (graphics-enhanced.md §3.25): the run's state by the same rule,
+    // Physical PBR lighting (graphics-enhanced.md В§3.25): the run's state by the same rule,
     // fixed before the first shader hook and material; the page's row changes the next start's.
     let physical_pbr = settings::physical_pbr_after_ini(graphics.physical_pbr, start_given.as_ref());
     nvf_assets::authored::set_physical_pbr(physical_pbr);
@@ -2316,7 +2420,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Its solid cores of blended shapes (most only while the light is drawn).
     .add_plugins(solid_cores::SolidCoresPlugin)
     // The sun visibility factor: cloud and terrain shadows on the sun (off until a producer sets it).
-    // Physical lighting's image-based light from the sky (graphics-enhanced.md §3.25); idle
+    // Physical lighting's image-based light from the sky (graphics-enhanced.md В§3.25); idle
     // without the row.
     .add_plugins(physical_ibl::PhysicalIblPlugin)
     .add_plugins(tone_presets::TonePresetsPlugin)
@@ -2467,6 +2571,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(Last, stream_pace::report)
     .init_resource::<AnimCost>()
     .add_systems(Update, advance_animations)
+    .add_systems(Update, t45_wear::draw.after(advance_animations).after(nvf_play::player::BodySet))
+    .add_systems(Update, t45_wear::inner_skin::pose.after(t45_wear::draw))
+    .add_systems(PostUpdate, t45_wear::grounding_trace::trace
+        .after(bevy::transform::TransformSystems::Propagate)
+        .run_if(t45_wear::grounding_trace::enabled))
     .add_systems(Update, particles::sync_idle_materials.after(anim_objects::hold).before(nvf_assets::material_anim::bind_rig_materials))
     // Vertex morphs (waving flags, sagging wires): docs/spec-notes/vertex-morphs.md.
     // [design, #5231] Written only while a visible entity draws the mesh: after this
@@ -2638,6 +2747,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(creator_view::CreatorViewPlugin { light_scale: args.light_scale });
             // The Vigor Tester's machine: its camera and lights, the room behind it.
             app.add_plugins(vigor_view::VigorViewPlugin);
+            app.add_systems(Update, furniture::frames::command.after(nvf_play::console::ConsoleSet).in_set(nvf_play::PlaySet::Ui))
+                .add_systems(Update, furniture::frames::sync.after(world::stream).before(t45_wear::draw));
             app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, wrecks::WrecksPlugin, shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
             app.insert_resource(nvf_play::aim_zoom::Scope3d { on: args.scope_3d, lens: false });
             // Advanced Movement's parts are off unless switched on, Advanced Recoil on under
@@ -3427,14 +3538,28 @@ struct AnimCost {
 fn advance_animations(
     time: Res<Time>,
     // A full-detail ring copy's idle stays still while its cell is hidden (full_detail.rs).
-    playing: Query<&mut nvf_assets::anim_play::Playing, Without<full_detail::RingDormant>>,
+    playing: Query<(Entity, &mut nvf_assets::anim_play::Playing), Without<full_detail::RingDormant>>,
+    use_state: Option<Res<furniture::PlayerUse>>,
+    rigs: Query<&object_anims::GroupRig>,
     transforms: Query<&mut Transform>,
     visibility: Query<&mut Visibility>,
     mut cost: ResMut<AnimCost>,
 ) {
     let t0 = std::time::Instant::now();
     let n = playing.iter().len();
-    cost.switched += nvf_assets::anim_play::advance_instances(time, playing, transforms, visibility) as u64;
+    // The player and the carried frame must sample the same exit instant,
+    // especially the first tick. Other object playback keeps its own clock.
+    let exit = use_state.as_deref().and_then(furniture::PlayerUse::power_armor_exit_clock);
+    let enter = use_state.as_deref().and_then(furniture::PlayerUse::power_armor_entry_clock);
+    cost.switched += nvf_assets::anim_play::advance_instances(
+        time, playing, transforms, visibility, |entity, group| {
+            let (reference, seconds) = if group.name.eq_ignore_ascii_case("Backward") { exit? }
+                else if group.name.eq_ignore_ascii_case("Forward") { enter? }
+                else { return None; };
+            let rig = rigs.get(entity).ok()?;
+            (reference == rig.form_id && fo4_port::is_t45_frame(rig.source())).then_some(seconds)
+        },
+    ) as u64;
     cost.total += t0.elapsed();
     cost.frames += 1;
     cost.clip_frames += n as u64;
