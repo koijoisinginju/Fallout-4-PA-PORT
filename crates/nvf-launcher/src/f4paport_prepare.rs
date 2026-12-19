@@ -11,6 +11,82 @@ use std::{
 mod source_preflight;
 
 
+struct PrepareArmor {
+    python: PathBuf,
+    blender: PathBuf,
+    importer: PathBuf,
+    addon: PathBuf,
+    neutral_static_fx: bool,
+}
+impl PrepareArmor {
+    fn run(&self,scratch:&source_preflight::Scratch,fnv:&Path,fo4:&Path,nonce:&str,expected:&str,
+        current:impl Fn()->bool)->Result<(),String>{
+        use fnv_install::fo4_port as port;
+        if !current(){return Err("Ordinary armor request was cancelled".into());}
+        port::check_armor_converter_bundle(&self.importer)?;
+        let mut motion=Command::new(&self.blender);
+        motion.current_dir(scratch.root())
+            .args(["--factory-startup","--disable-autoexec","-b","--python-exit-code","1","--python"])
+            .arg(self.importer.join("worn_exterior.py")).arg("--")
+            .arg("--job").arg(scratch.root()).arg("--fnv").arg(fnv)
+            .arg("--nonce").arg(nonce).arg("--stock-digest").arg(expected)
+            .env("BLENDER_USER_CONFIG",scratch.root()).env("BLENDER_USER_SCRIPTS",scratch.root())
+            .env("TEMP",scratch.root()).env("TMP",scratch.root());
+        self.wait_worker(motion,scratch,&current,"Native motion generation","")?;
+        port::check_armor_converter_bundle(&self.importer)?;
+
+        let mut cmd=Command::new(&self.python);
+        cmd.current_dir(scratch.root()).arg("-I").arg("-B")
+            .arg(self.importer.join("armor_prepare.py"))
+            .arg("--job").arg(scratch.root())
+            .arg("--fnv").arg(fnv).arg("--fo4").arg(fo4).arg("--addon").arg(&self.addon)
+            .arg("--nonce").arg(nonce).arg("--stock-digest").arg(expected);
+        if self.neutral_static_fx {cmd.arg("--neutral-static-fx");}
+        let hint=if self.neutral_static_fx {""} else {
+            " If Tesla or Overboss effects are unsupported, you can explicitly select the static models without glow or electricity."
+        };
+        self.wait_worker(cmd,scratch,&current,"Ordinary armor converter",hint)?;
+        port::check_armor_converter_bundle(&self.importer)?;
+        Ok(())
+    }
+
+    fn wait_worker(&self,mut cmd:Command,scratch:&source_preflight::Scratch,
+        current:&impl Fn()->bool,label:&str,hint:&str)->Result<(),String>{
+        if !current() {return Err(format!("{label} was cancelled before starting."));}
+        let log=fs::OpenOptions::new().append(true).open(scratch.log()).map_err(|e|e.to_string())?;
+        let stderr=log.try_clone().map_err(|e|e.to_string())?;
+        cmd.stdin(Stdio::null()).stdout(log).stderr(stderr)
+            .env_remove("PYTHONPATH").env_remove("PYTHONHOME")
+            .env_remove("PYTHONSTARTUP").env_remove("PYTHONOPTIMIZE");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut child=cmd.spawn().map_err(|e|format!("Could not run {label}: {e}"))?;
+        let start=std::time::Instant::now();
+        loop {
+            if !current() || start.elapsed()>std::time::Duration::from_secs(900) {
+                let _=child.kill();
+                let _=child.wait();
+                return Err(format!("{label} was cancelled or timed out. Nothing installed."));
+            }
+            match child.try_wait() {
+                Ok(Some(s)) if s.success()=>break,
+                Ok(Some(s))=>return Err(format!("{label} failed ({s}). Previous selection unchanged.{hint}")),
+                Ok(None)=>std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(err)=>{
+                    let _=child.kill();
+                    let _=child.wait();
+                    return Err(format!("{label} did not complete: {err}"));
+                }
+            }
+        }
+        if !current(){return Err(format!("{label} request changed after conversion"));}
+        Ok(())
+    }
+}
+
 struct SourceJob {
     scratch:source_preflight::Scratch,
     home:PathBuf,
@@ -20,6 +96,7 @@ struct SourceJob {
     selector:Option<Vec<u8>>,
     master_pair:[String;2],
     activation_stamp:Option<Vec<u8>>,
+    armor:Option<PrepareArmor>,
 }
 fn source_selector_stamp(home:&Path)->Result<Option<Vec<u8>>,String>{
     use fnv_install::fo4_port::source_contract::{SELECTOR,REQUEST};
@@ -200,6 +277,18 @@ impl Job {
     pub(crate) fn start_source_preflight(
         home: &Path, fnv: &Path, fo4: &Path, paths: &ToolPaths,
     ) -> Result<Self, String> {
+        Self::start_source_request(home,fnv,fo4,paths,None)
+    }
+
+    /// Explicit ordinary /3 lane. Wiring the user-facing opt-in remains a
+    /// release decision: never silently choose neutral effects for the user.
+    pub(crate) fn start_source_armor(home:&Path,fnv:&Path,fo4:&Path,paths:&ToolPaths,neutral_static_fx:bool)
+        ->Result<Self,String>{
+        Self::start_source_request(home,fnv,fo4,paths,Some(neutral_static_fx))
+    }
+
+    fn start_source_request(home:&Path,fnv:&Path,fo4:&Path,paths:&ToolPaths,armor_policy:Option<bool>)
+        ->Result<Self,String>{
         if !cfg!(windows) || !fnv_install::fo4_port::enabled(home) {
             return Err("Source-only F4PAPORT preflight is not enabled.".into());
         }
@@ -230,6 +319,15 @@ impl Job {
         let cli = required("fnvtool.exe")?;
         let addon = required("io_scene_nifly/__init__.py")?;
         let (python, blender) = external_programs(&support, paths)?;
+        let armor=if let Some(neutral_static_fx)=armor_policy{
+            if port::source_contract::activation::presenter_ready_for_qa(home).is_some() {
+                return Err("A disposable QA host cannot start ordinary armor Prepare".into());
+            }
+            let importer=support.join("importer");
+            port::check_armor_converter_bundle(&importer)?;
+            Some(PrepareArmor{python:python.clone(),blender:blender.clone(),importer,
+                addon:addon.parent().ok_or("Cannot locate PyNifly.")?.to_owned(),neutral_static_fx})
+        }else{None};
         let temp = std::env::temp_dir().canonicalize().map_err(|e| format!("Temporary folder: {e}"))?;
         if !home.is_absolute() || fnv_install::is_within(&temp, home) || game.contains(&temp)
             || fnv_install::is_within(&temp, fo4_root) || fnv_install::is_within(&temp, &support)
@@ -250,7 +348,7 @@ impl Job {
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         let child = command.spawn().map_err(|e| format!("Could not start F4PAPORT source preflight: {e}"))?;
-        Ok(Self { child, log, cancel, cancelled: false, source: Some(SourceJob{scratch,home:home.into(),fnv:fnv.into(),fo4:fo4_data,nonce,selector,master_pair,activation_stamp}) })
+        Ok(Self { child, log, cancel, cancelled: false, source: Some(SourceJob{scratch,home:home.into(),fnv:fnv.into(),fo4:fo4_data,nonce,selector,master_pair,activation_stamp,armor}) })
     }
 
     pub(crate) fn is_source_preflight(&self) -> bool { self.source.is_some() }
@@ -283,8 +381,12 @@ impl Job {
         if port::source_master_pair(&source.fnv,&source.fo4)?!=source.master_pair {
             return Err("Original game masters changed during Source Prepare. Nothing was installed.".into());
         }
-        let outcome=port::check_generated_source_job(source.scratch.root(),&source.fnv,&source.fo4,&source.nonce,
-            || active(source.scratch.root(),&source.home,&source.fnv,&source.fo4,&source.selector))?;
+        let current=|| active(source.scratch.root(),&source.home,&source.fnv,&source.fo4,&source.selector);
+        let stock=port::check_generated_source_job(source.scratch.root(),&source.fnv,&source.fo4,&source.nonce,&current)?;
+        let outcome=if let Some(armor)=source.armor.as_ref(){
+            armor.run(&source.scratch,&source.fnv,&source.fo4,&source.nonce,&stock.manifest_sha,&current)?;
+            port::check_generated_armor_job(source.scratch.root(),&source.fnv,&source.fo4,&source.nonce,&stock,&current)?
+        }else{stock};
         if !active(source.scratch.root(),&source.home,&source.fnv,&source.fo4,&source.selector){
             return Err("Source Prepare was revoked after structural validation. Nothing installed.".into());
         }
@@ -299,7 +401,8 @@ impl Job {
         if port::source_contract::activation::presenter_ready_for_qa(&source.home).is_some() {
             let _ = source.scratch.finish();
         }
-        Ok(format!("Installed {} verified files, manifest {}", outcome.roles, installed.manifest))
+        let format=if source.armor.is_some(){"/3"}else{"/2"};
+        Ok(format!("Installed: {format}. {} verified files, manifest {}", outcome.roles, installed.manifest))
     }
 
     pub(crate) fn phase(&self) -> &'static str {

@@ -102,10 +102,10 @@ use fnv_sim::{FormId, RefTable, World};
 use fnv_world::WorldIndex;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Frames a new game's or a load's Script Runner files wait at most for the player's
 /// models [engineering choice: about 5 s at 60 FPS; the models are usually in place within
@@ -366,7 +366,8 @@ pub struct TickStats {
 }
 
 impl ScriptState {
-    fn new(d: PlayData, refs: &'static RefTable, new_game: bool, unattended: bool, no_messages: bool) -> ScriptState {
+    fn new(d: PlayData, refs: &'static RefTable, new_game: bool, unattended: bool, no_messages: bool,
+        preloaded: Option<(&'static GameData,f64)>) -> ScriptState {
         let off = match std::env::var("NVF_PLAY_SCRIPTS").as_deref() {
             Ok("0") | Ok("off") | Ok("false") => Some("NVF_PLAY_SCRIPTS=0".to_string()),
             _ => None,
@@ -408,14 +409,21 @@ impl ScriptState {
                 None
             }
         });
-        source_compile_mode(unattended);
+        if preloaded.is_none() { source_compile_mode(unattended); }
         // Mods' files are written under NVForever's own mods layer, never the game folder;
         // an unattended run in the player's home keeps them in memory, as the settings
         // (fnv_game::mod_files).
         let own_home = std::env::var_os(fnv_install::HOME_ENV).is_some_and(|h| !h.is_empty());
         let write = (!unattended || own_home).then(|| fnv_install::EngineHome::default_root().map(|r| fnv_install::EngineHome::new(r).mods())).flatten();
         fnv_game::mod_files::update_roots(|r| r.write = write);
-        let loader = off.is_none().then(|| Mutex::new(start_loading(d, refs)));
+        let loader = off.is_none().then(|| Mutex::new(match preloaded {
+            Some(loaded) => {
+                let (tx, rx) = mpsc::channel();
+                assert!(tx.send(Ok(loaded)).is_ok(), "prepared startup loader receiver");
+                rx
+            }
+            None => start_loading(d, refs),
+        }));
         ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), pending_game: None, held: false, mod_log: None }
     }
 
@@ -708,6 +716,152 @@ fn inventory_sources(_data: &GameData, sim: &SimState, game: &Game<'_>) -> std::
     }).collect()
 }
 
+/// An already validated snapshot that has not replaced the runtime, session,
+/// or played world. This type does not authorize a load or a handoff.
+struct PreparedRestore {
+    restored: Game<'static>,
+    stand_in: World<'static>,
+    changed: Vec<FormId>,
+}
+
+impl PreparedStartup {
+    /// Prepare the same checked world and game data used by PlayPlugin/ScriptPlugin.
+    /// This is called once after final CPU startup and before any GPU or SaveHook.
+    /// Callers keep the authenticated mount alive, and do not send Ready if this fails.
+    pub fn prepare(
+        d: PlayData, assets: &nvf_assets::GameData, load: &crate::save::PendingLoad,
+        validator: &crate::save::FrameInventoryValidator, no_messages: bool,
+    ) -> Result<Self, String> {
+        let ledger = load.inventory.as_deref().ok_or("prepared /3 load requires the verified armor ledger")?;
+        if ledger.is_empty() || load.order.is_some() || !load.body.game.coop.is_empty()
+            || !load.body.engine.coop.is_empty() {
+            return Err("prepared /3 load requires exact solo content and inventory".into());
+        }
+        if matches!(std::env::var("NVF_PLAY_SCRIPTS").as_deref(), Ok("0" | "off" | "false"))
+            || std::env::var_os("NVF_PLAY_TEST_LOAD_FAILS_LATE").is_some() {
+            return Err("script startup / restore refused".into());
+        }
+
+        let unattended = crate::test_aid::Unattended::from_env().0;
+        crate::script_input::init_mod_file_roots(assets);
+        source_compile_mode(unattended);
+        let sim = SimState::new(d.lo, d.schema, d.index);
+        let (data, secs) = start_loading(d, sim.refs).recv_timeout(Duration::from_secs(60))
+            .map_err(|e| format!("preflight script loader: {e}"))??;
+        let cfg = runtime_config(d.packages, no_messages);
+        let prepared = prepare_restore_data(data, cfg, &sim, load.body.game.clone(), Some(ledger), Some(validator))?;
+        Ok(Self {
+            d, path:load.path.clone(), files:signature(&load.body.game, &load.body.engine, ledger)?,
+            forms:sim.forms, refs:sim.refs, sim:Some(sim), no_messages,
+            loader:Some((data, secs)), data, prepared:Some(prepared), validator:validator.0.clone(),
+        })
+    }
+
+    pub(crate) fn take_sim(&mut self, d: PlayData) -> SimState {
+        // Only the exact once-prepared PlayPlugin may own this simulation.
+        assert!(std::ptr::eq(self.d.lo, d.lo) && std::ptr::eq(self.d.index, d.index)
+            && std::ptr::eq(self.d.schema, d.schema) && self.d.world == d.world
+            && self.d.interior == d.interior && self.d.eye.map(f32::to_bits) == d.eye.map(f32::to_bits)
+            && self.d.heading_deg.to_bits() == d.heading_deg.to_bits()
+            && self.d.pitch_deg.to_bits() == d.pitch_deg.to_bits() && self.d.packages == d.packages
+            && self.d.start_at_cell_spot == d.start_at_cell_spot
+            && self.d.auto_walk.to_bits() == d.auto_walk.to_bits(),
+            "prepared /3 startup used for a different world");
+        self.sim.take().expect("prepared /3 simulation consumed twice")
+    }
+
+    fn take_loader(&mut self, refs: &RefTable, no_messages: bool) -> (&'static GameData, f64) {
+        assert!(std::ptr::eq(self.refs, refs) && self.no_messages == no_messages,
+            "prepared /3 script data used for another startup");
+        self.loader.take().expect("prepared /3 script data consumed twice")
+    }
+
+    fn commit_once(
+        &mut self, rt: &mut Runtime, sim: &mut SimState, path: &Path,
+        snapshot: &fnv_game::game::GameSnapshot,
+        engine: Option<&crate::save::PendingEngine>,
+        saved: Option<&str>, validator: Option<&crate::save::FrameInventoryValidator>,
+    ) -> Result<Vec<FormId>, String> {
+        let v = validator.ok_or("prepared /3 mount validator missing at publication")?;
+        let e = engine.ok_or("prepared /3 engine state missing at publication")?;
+        let saved = saved.ok_or("prepared /3 inventory missing at publication")?;
+        if !std::sync::Arc::ptr_eq(&v.0, &self.validator)
+            || self.path != path || e.1 != self.path || e.2.is_some()
+            || !std::ptr::eq(rt.game.data, self.data)
+            || !std::ptr::eq(sim.refs, self.refs) || !std::ptr::eq(sim.forms, self.forms)
+            || signature(snapshot, &e.0, saved)? != self.files {
+            return Err("prepared /3 publication disagrees with exact software preflight".into());
+        }
+        let prepared = self.prepared.take().ok_or("prepared /3 restore already consumed")?;
+        Ok(rt.commit_restore(sim, prepared))
+    }
+}
+
+fn signature(game: &fnv_game::game::GameSnapshot, engine: &crate::save::EngineSnapshot, ledger: &str)
+    -> Result<[String; 3], String>
+{
+    let game = serde_json::to_vec(game).map_err(|e| e.to_string())?;
+    let engine = serde_json::to_vec(engine).map_err(|e| e.to_string())?;
+    Ok([fnv_util::sha256::hex(&game), fnv_util::sha256::hex(&engine), fnv_util::sha256::hex(ledger.as_bytes())])
+}
+
+/// Owned child software preflight, consumed by exact startup only. The presence
+/// of this resource is internal; it is not lease or parent-commit permission.
+fn prepare_restore_data(data: &'static GameData, cfg:GameConfig, sim:&SimState,
+    mut s:fnv_game::game::GameSnapshot, inventory:Option<&str>,
+    validate:Option<&crate::save::FrameInventoryValidator>,
+) -> Result<PreparedRestore,String> {
+    if std::env::var_os("NVF_PLAY_TEST_SAVE_SAME_ROLLS").is_none_or(|v| v == "0") {
+        let jump = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()) << 16;
+        for pos in [&mut s.rng_word_pos, &mut s.sim.rng_word_pos] {
+            let p: u128 = pos.parse().map_err(|_| format!("bad rng_word_pos {pos:?}"))?;
+            *pos = p.wrapping_add(jump).to_string();
+        }
+    }
+    let world = World::restore(sim.forms, sim.refs, &s.sim)?;
+    if inventory.is_none() && world.frame_inventory_spawns().next().is_some() {
+        return Err("Save lost the checked inventory for its typed spawned frames.".into());
+    }
+    // Moves the save caught during their fade are made as the game restores: those
+    // references are redrawn too, changed by the save or not.
+    let changed: Vec<FormId> = s.sim.refs.keys().chain(s.fade_moves.keys()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+    // The game restores on the played world, so that what it does there stays (the
+    // moves above), and hands it back for `sim`; it keeps a stand-in between turns
+    // (`with_world`).
+    let stand_in = World::new(sim.forms, sim.refs, world.config());
+    // A refused snapshot must not drain the active game's session.
+    let mut restored = Game::restore(data, world, cfg, &s)?;
+    // No live game, epoch, session or PA ledger was changed if this fails.
+    if let Some(raw)=inventory {
+        let validate=validate.ok_or("F4PAPORT saved ownership requires a checked mounted catalog")?;
+        (validate.0)(&restored.world,raw)?;
+        restored.world.replace_frame_inventory(Some(raw.into()));
+    }
+    Ok(PreparedRestore { restored, stand_in, changed })
+}
+
+#[derive(Resource)]
+pub struct PreparedStartup {
+    d: PlayData,
+    path: PathBuf,
+    files: [String; 3],
+    forms: &'static fnv_sim::FormStore,
+    refs: &'static RefTable,
+    sim: Option<SimState>,
+    no_messages: bool,
+    loader: Option<(&'static GameData, f64)>,
+    data: &'static GameData,
+    prepared: Option<PreparedRestore>,
+    validator: std::sync::Arc<dyn Fn(&World<'_>, &str) -> Result<(), String> + Send + Sync>,
+}
+
+
+
+fn runtime_config(packages: bool, no_messages: bool) -> GameConfig {
+    GameConfig { frame_seconds: 1.0 / 60.0, package_interval: packages.then_some(PACKAGE_INTERVAL),
+        answer_ok_boxes:no_messages, ..GameConfig::default() }
+}
+
 impl Runtime {
     fn new(
         data: &'static GameData,
@@ -720,7 +874,7 @@ impl Runtime {
         // `GameConfig::modal_message_boxes`). With actors living by their packages, the
         // packages' scripts and idles run from the first frame (the residents ask for the
         // same interval when they start).
-        let cfg = GameConfig { frame_seconds: 1.0 / 60.0, package_interval: packages.then_some(PACKAGE_INTERVAL), ..GameConfig::default() };
+        let cfg = runtime_config(packages, false);
         let mut game = Game::new(data, World::new(sim.forms, sim.refs, sim.world.config()), cfg);
         if let Some(tweaks) = tweaks {
             game.bind_stewie_stat_settings(tweaks);
@@ -781,26 +935,28 @@ impl Runtime {
     /// simulation's world and the game's own state. The random numbers start from a
     /// fresh position unless `NVF_PLAY_TEST_SAVE_SAME_ROLLS=1` (docs/design/save-load.md
     /// §5 q3). Returns the references the save changed or a saved fade move moved (to redraw).
-    pub(crate) fn restore_save(&mut self, sim: &mut SimState, mut s: fnv_game::game::GameSnapshot) -> Result<Vec<FormId>, String> {
-        if std::env::var_os("NVF_PLAY_TEST_SAVE_SAME_ROLLS").is_none_or(|v| v == "0") {
-            let jump = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()) << 16;
-            for pos in [&mut s.rng_word_pos, &mut s.sim.rng_word_pos] {
-                let p: u128 = pos.parse().map_err(|_| format!("bad rng_word_pos {pos:?}"))?;
-                *pos = p.wrapping_add(jump).to_string();
-            }
-        }
-        let world = World::restore(sim.forms, sim.refs, &s.sim)?;
-        // Moves the save caught during their fade are made as the game restores: those
-        // references are redrawn too, changed by the save or not.
-        let changed: Vec<FormId> = s.sim.refs.keys().chain(s.fade_moves.keys()).copied().collect::<BTreeSet<_>>().into_iter().collect();
-        let data = self.game.data;
-        let cfg = self.game.cfg;
-        // The game restores on the played world, so that what it does there stays (the
-        // moves above), and hands it back for `sim`; it keeps a stand-in between turns
-        // (`with_world`).
-        let stand_in = World::new(sim.forms, sim.refs, world.config());
-        // A refused snapshot must not drain the active game's session.
-        let mut restored = Game::restore(data, world, cfg, &s)?;
+    pub(crate) fn restore_save(&mut self, sim: &mut SimState, s: fnv_game::game::GameSnapshot) -> Result<Vec<FormId>, String> {
+        self.restore_with_armor(sim,s,None,None)
+    }
+
+    fn restore_with_armor(&mut self, sim:&mut SimState, s:fnv_game::game::GameSnapshot,
+        inventory:Option<&str>, validate:Option<&crate::save::FrameInventoryValidator>,
+    ) -> Result<Vec<FormId>,String> {
+        let prepared = self.prepare_restore(sim, s, inventory, validate)?;
+        Ok(self.commit_restore(sim, prepared))
+    }
+
+    /// Validate the real staged world before any publication. Can fail without
+    /// draining a working game, and does not run load events or SaveHooks.
+    fn prepare_restore(&self, sim:&SimState, s:fnv_game::game::GameSnapshot,
+        inventory:Option<&str>, validate:Option<&crate::save::FrameInventoryValidator>,
+    ) -> Result<PreparedRestore,String> {
+        prepare_restore_data(self.game.data, self.game.cfg, sim, s, inventory, validate)
+    }
+
+    fn commit_restore(&mut self, sim:&mut SimState, prepared:PreparedRestore) -> Vec<FormId> {
+        let PreparedRestore { mut restored, stand_in, changed } = prepared;
+        let data = restored.data;
         let session = self.game.take_session();
         restored.put_session(session);
         // Preserve the live window surface size across save loads so load-time scripts
@@ -832,7 +988,7 @@ impl Runtime {
             rt.game.sync_player_level();
             rt.snapshot_inventory();
         });
-        Ok(changed)
+        changed
     }
 
     /// The New Game menu starts the character-generation quest, VCG00 unless the INI's
@@ -2023,7 +2179,9 @@ impl Plugin for ScriptPlugin {
         let new_game = app.world().contains_resource::<NewGame>();
         let unattended = crate::test_aid::Unattended::from_env().0;
         let no_messages = app.world().contains_resource::<NoMessages>();
-        let mut st = ScriptState::new(d, refs, new_game, unattended, no_messages);
+        let preloaded = app.world_mut().get_resource_mut::<PreparedStartup>()
+            .map(|mut p| p.take_loader(refs, no_messages));
+        let mut st = ScriptState::new(d, refs, new_game, unattended, no_messages, preloaded);
         st.start = GameStart::of_app(app);
         app.insert_resource(st)
             .insert_resource(crate::pause::WorldAidClock::from_env())
@@ -2268,6 +2426,10 @@ type UsesAndLoads<'w> = (
     // A co-op guest's join in progress: its triggers are not fired (`crate::save::KeepSolo`).
     Option<Res<'w, crate::save::KeepSolo>>,
     Option<Res<'w, crate::tweaks::TweakSettings>>,
+    Option<ResMut<'w, crate::save::PendingFrameInventory>>,
+    Option<Res<'w, crate::save::FrameInventoryValidator>>,
+    Option<ResMut<'w, PreparedStartup>>,
+    MessageWriter<'w, AppExit>,
 );
 
 /// [`run_scripts`]'s loading screen, keys, menu files, the pause menu's page and the
@@ -2331,7 +2493,7 @@ pub(crate) fn run_scripts(
     mut travel: MessageWriter<TravelRequest>,
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
-    (mut sit, mut terminals, mut doors, mut refused, pending_engine, joining, tweak_settings): UsesAndLoads,
+    (mut sit, mut terminals, mut doors, mut refused, pending_engine, joining, tweak_settings, mut frame_inventory, inventory_validator, mut prepared_startup, mut app_exit): UsesAndLoads,
     paused: Res<crate::pause::Paused>,
     (mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open): ScreenAndMenus,
 ) {
@@ -2355,6 +2517,9 @@ pub(crate) fn run_scripts(
             }
             Some(Ok((data, secs))) => {
                 st.loader = None;
+                if prepared_startup.is_some() && st.pending_game.is_none() {
+                    error!("prepared /3 startup missing save"); app_exit.write(AppExit::error()); return;
+                }
                 let tweaks = tweak_settings.as_deref().map(|settings| &settings.game);
                 let mut rt = Runtime::new(data, &mut sim, st.new_game, play.0.packages, tweaks);
                 // A save loaded later keeps the game's configuration (`Runtime::restore_save`).
@@ -2378,9 +2543,22 @@ pub(crate) fn run_scripts(
                     with_world(&mut rt, &mut sim, start_menu_frames);
                     rt.start_frames_before_load = true;
                     // Test aid: `save::read_for_load` lets no save through that fails here.
-                    let restore = if std::env::var_os("NVF_PLAY_TEST_LOAD_FAILS_LATE").is_some() { Err("test aid NVF_PLAY_TEST_LOAD_FAILS_LATE".to_string()) } else { rt.restore_save(&mut sim, *snap) };
+                    let restore = if std::env::var_os("NVF_PLAY_TEST_LOAD_FAILS_LATE").is_some() { Err("test aid NVF_PLAY_TEST_LOAD_FAILS_LATE".to_string()) } else {
+                        let pending=frame_inventory.as_deref_mut().and_then(|v|v.0.take());
+                        if pending.as_ref().is_some_and(|(p,_)|p!=&path) {
+                            Err("F4PAPORT inventory was staged for a different save".into())
+                        } else if let Some(p)=prepared_startup.as_deref_mut() {
+                            p.commit_once(&mut rt, &mut sim, &path, &snap, pending_engine.as_deref(),
+                                pending.as_ref().map(|(_,raw)|raw.as_str()), inventory_validator.as_deref())
+                        } else {
+                            rt.restore_with_armor(&mut sim,*snap,pending.as_ref().map(|(_,raw)|raw.as_str()),inventory_validator.as_deref())
+                        }
+                    };
                     match restore {
                         Ok(changed_refs) => {
+                            if let Some(raw)=sim.world.frame_inventory() {
+                                crate::save::inventory_trace("load_commit",&path,&fnv_util::sha256::hex(raw.as_bytes()));
+                            }
                             info!("load: restored {}: {} changed references, {} quests, {} script instances", path.display(), changed_refs.len(), rt.game.quests.len(), rt.game.instances.len());
                             restored = true;
                             if let Some(tweaks) = tweaks {
@@ -2422,6 +2600,11 @@ pub(crate) fn run_scripts(
                             }
                         }
                         Err(e) => {
+                            if prepared_startup.is_some() {
+                                error!("prepared /3 startup refused after commit: {e}");
+                                app_exit.write(AppExit::error());
+                                return;
+                            }
                             // No game goes on: without a runtime no script runs, the engine
                             // part is not put back, nothing can be saved and the loading
                             // screen stays up until the next run has the main menu.
@@ -3010,6 +3193,7 @@ fn hold_player(
     (blackjack, poker, caravan, wheel, slots): (Option<Res<crate::blackjack::BlackjackScreen>>, Res<crate::poker::PokerScreen>, Option<Res<crate::caravan::CaravanScreen>>, Option<Res<crate::companion_wheel::WheelScreen>>, Option<Res<crate::slots::SlotsScreen>>),
     state: Res<State<PlayState>>,
     mut next: ResMut<NextState<PlayState>>,
+    frame_menu: Option<Res<crate::frame_menu::FrameMenu>>,
 ) {
     // The pause menu is also a `PlayState::Menu` without an engine menu: it is its own.
     // So are the wait menu (`crate::wait`), a terminal (`crate::terminal`), the
@@ -3021,7 +3205,8 @@ fn hold_player(
     if active.0.is_some() || paused.0 || wait.is_open() || terminal.0.is_some() || lockpick.0.is_some() || console.open || recipe.is_some_and(|r| r.is_open()) || repair.is_some_and(|r| r.is_open()) || table {
         return;
     }
-    let held = script.rt.as_ref().and_then(|rt| rt.game.menu).is_some_and(is_script_menu);
+    let held = script.rt.as_ref().and_then(|rt| rt.game.menu).is_some_and(is_script_menu)
+        || frame_menu.as_deref().is_some_and(crate::frame_menu::FrameMenu::is_open);
     match (*state.get(), held) {
         (PlayState::Playing, true) => next.set(PlayState::Menu),
         (PlayState::Menu, false) => next.set(PlayState::Playing),
@@ -3312,6 +3497,44 @@ mod restore_tests {
         assert!(rt.game.script_looks.fade_moves.is_empty(), "nothing is left to make it again");
         // What a script reads in its turn.
         with_world(&mut rt, &mut sim, |rt| assert_eq!(rt.game.world.peek(ACTOR).unwrap().pos, there));
+    }
+
+    /// The preflight must check the restored (not current) world, but a rejected
+    /// inventory can't publish it. A valid preparation also must stay isolated
+    /// until the exact prepared object is explicitly committed.
+    #[test]
+    fn prepared_armor_restore_checks_new_world_without_changing_live_game() {
+        let (mut rt, mut sim, saved) = in_fade();
+        let old_epoch = sim.world.created_epoch();
+        let old_world = sim.world.snapshot();
+        let old_stand_in = rt.game.world.snapshot();
+        let good_ledger = "test-only verified ledger";
+        let validator = crate::save::FrameInventoryValidator(std::sync::Arc::new(|world, raw| {
+            let expected = [SAVED_AT[0] + 1.0, SAVED_AT[1], SAVED_AT[2]];
+            assert_eq!(world.peek(ACTOR).map(|p| (p.pos, p.cell)), Some((expected, Some(MARKER_CELL))));
+            if raw == "test-only verified ledger" { Ok(()) } else { Err("wrong ledger".into()) }
+        }));
+
+        assert!(matches!(rt.prepare_restore(&sim, saved.clone(), Some("unverified"), Some(&validator)),
+            Err(e) if e == "wrong ledger"));
+        assert!(matches!(rt.prepare_restore(&sim, saved.clone(), Some(good_ledger), None),
+            Err(e) if e.contains("checked mounted catalog")));
+        let prepared = rt.prepare_restore(&sim, saved, Some(good_ledger), Some(&validator)).unwrap();
+
+        assert_eq!(sim.world.created_epoch(), old_epoch);
+        assert_eq!(sim.world.snapshot(), old_world);
+        assert_eq!(rt.game.world.snapshot(), old_stand_in);
+        assert_eq!(sim.world.frame_inventory(), None);
+        assert!(!rt.restored_from_save);
+        assert_eq!(prepared.restored.world.frame_inventory(), Some(good_ledger));
+
+        let new_epoch = prepared.restored.world.created_epoch();
+        assert_ne!(new_epoch, old_epoch);
+        let changed = rt.commit_restore(&mut sim, prepared);
+        assert_eq!(changed, [ACTOR, MARKER]);
+        assert_eq!(sim.world.created_epoch(), new_epoch);
+        assert_eq!(sim.world.frame_inventory(), Some(good_ledger));
+        assert!(rt.restored_from_save);
     }
 
     /// #1590: a refused restore touches neither world.

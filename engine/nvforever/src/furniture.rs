@@ -881,13 +881,24 @@ struct PlayerUsing {
     wear: Option<crate::t45_wear::Clock>,
 }
 
-// Physics uses capsule feet. The carrier and humanoid share the drawn datum.
+// The player physics held branch copies this exact anchor to both feet
+// readings, marks grounded and returns without refreshing the cached sink.
+fn same_source_close_hold(
+    close_tick:Option<u32>, tick:u32, anchor:[f32;3], hold:Option<[f32;3]>,
+    feet:[f32;3], capsule:Option<[f32;3]>,
+)->bool {
+    close_tick.and_then(|t|t.checked_add(1))==Some(tick) &&
+        hold==Some(anchor) && feet==anchor && capsule==Some(anchor)
+}
+
+// Physics normally uses capsule feet. The one carried close anchor already
+// uses the drawn datum and must not have the capsule sink subtracted again.
 // Hold the last support offset during free flight; do not snap to a lower floor.
-fn wear_surface(feet: [f32; 3], remembered: &mut Option<f32>, current: Option<f32>, rest: f32) -> [f32; 3] {
+fn wear_surface(feet: [f32; 3], remembered: &mut Option<f32>, current: Option<f32>, rest: f32, already_drawn:bool) -> [f32; 3] {
     if let Some(sink) = current.filter(|s|s.is_finite()) {
         *remembered = Some(sink);
     }
-    [feet[0], feet[1], feet[2] - remembered.unwrap_or(rest)]
+    if already_drawn {feet} else {[feet[0], feet[1], feet[2] - remembered.unwrap_or(rest)]}
 }
 
 /// The player's use of furniture.
@@ -895,12 +906,14 @@ fn wear_surface(feet: [f32; 3], remembered: &mut Option<f32>, current: Option<f3
 pub struct PlayerUse {
     using: Option<PlayerUsing>,
     serial: u32,
-    last_frame: Option<(u64,u32)>,
+    last_frame: Option<(u64, u32, frames::Anchor, u32)>,
     frame_epoch: Option<u64>,
     wear_origin: Option<(u32,Frame)>,
     wear_now: Option<Frame>,
     wear_sink: Option<f32>,
     wear_pose: Option<crate::t45_wear::PosePair>,
+    worn_motion: Option<crate::t45_wear::WornMotion>,
+    accepted_motion: Option<(f32, f32, bool)>,
     source_exit_settle: Option<(f32,f32)>,
     source_observed_tick: Option<u32>,
     source_just_closed: bool,
@@ -908,6 +921,29 @@ pub struct PlayerUse {
 }
 
 impl PlayerUse {
+    /// Physical, presently worn source frame. A renderer, camera, parked reference
+    /// or startup pose cannot grant or revoke protection.
+    pub(crate) fn fitted_wear_identity(&self, tick: u32, epoch: u64) -> Option<(u32, u32, u32)> {
+        let u = self.using.as_ref()?;
+        (self.source_observed_tick == Some(tick)
+            && self.frame_epoch == Some(epoch) && self.source_motion_selected
+            && u.plan.t45 && u.plan.anchor.is_some() && u.usage.phase == Phase::On
+            && u.wear.is_some() && self.wear_origin.is_some_and(|(id, _)| id == u.plan.furniture))
+            .then_some((u.plan.furniture, u.plan.base, self.serial))
+    }
+
+
+    /// Read after drive_player and require the current FrameCount tick.
+    pub(crate) fn worn_motion(&self) -> Option<crate::t45_wear::WornMotion> {
+        self.worn_motion
+    }
+
+    /// Only the live /2 takeoff clock displaces C's legacy rising-edge cue.
+    pub(crate) fn has_worn_jump_marker(&self) -> bool {
+        self.using.as_ref().and_then(|u| u.wear.as_ref())
+            .is_some_and(crate::t45_wear::Clock::has_jump_marker)
+    }
+
     // Evidence only: the interval consumed by the actual exit_pair update, not inferred f459.
     pub(crate) fn f4pa_observed_native_settle(&self,id:u32,frame:u32)->Option<(u32,f32,f32)> {
         if self.source_observed_tick != Some(frame) {return None;}
@@ -949,6 +985,8 @@ impl PlayerUse {
         self.wear_now = None;
         self.wear_sink = None;
         self.wear_pose = None;
+        self.worn_motion = None;
+        self.accepted_motion = None;
         self.frame_epoch = None;
     }
 
@@ -964,6 +1002,12 @@ impl PlayerUse {
         Self::t45_switch_enabled() && self.using.as_ref().is_some_and(|u| {
             u.usage.phase == Phase::On && u.plan.t45
         })
+    }
+
+    /// Worn source Courier pose, independent of the legacy T-45 lab switch.
+    pub(crate) fn source_armor_worn(&self) -> bool {
+        self.source_courier_active() && self.wear_pose.is_some()
+            && self.using.as_ref().is_some_and(|u| u.usage.phase == Phase::On)
     }
 
     pub(crate) fn source_entry_anchor(&self)->Option<&Clip>{
@@ -1056,7 +1100,11 @@ pub fn drive_player(
 ) {
     // BodySet follows player physics. Drain even outside wear so an old
     // impact cannot carry across entry, exit, or the moved_away path below.
-    let touchdown = landed.read().last().map(|event| event.speed);
+    state_.worn_motion = None;
+    let contact = std::mem::take(&mut seat.power_frame_contact);
+    let push = seat.power_frame_forward.take();
+    let held = seat.power_frame_landing_hold;
+    let touchdown = contact.impact.or(landed.read().last().map(|event| event.speed));
     if intent.sneak {
         // Same post-physics sampling point for both sides of the Ctrl comparison.
         // Opt into this log target for a controlled straight, flat traverse.
@@ -1068,7 +1116,6 @@ pub fn drive_player(
     seat.power_frame_worn = false;
     seat.power_frame_transition = false;
     seat.power_frame_run_cap = None;
-    seat.power_frame_crouch = None;
     seat.power_frame_landing_hold = false;
     let Some(mut f) = f else {
         seat.frame_input.parked(None);
@@ -1083,6 +1130,7 @@ pub fn drive_player(
     body.3 = false;
     st.wear_pose = None;
     st.source_exit_settle = None;
+    let prior_close=st.source_observed_tick.filter(|_|st.source_just_closed);
     st.source_observed_tick = Some(frame_count.0);
     st.source_just_closed = false;
     let source_motion=source.as_deref().and_then(|o|o.source_motion());
@@ -1174,7 +1222,7 @@ pub fn drive_player(
     let Some(u) = st.using.as_mut() else {
         // Preserve re-entry near the parked frame, but dispatch it through Activate
         // only after current-frame world targets and modal input have first refusal.
-        let nearby = st.last_frame.and_then(|(epoch, id)| {
+        let nearby = st.last_frame.and_then(|(epoch, id, _, _)| {
             if !playing || sim.world.created_epoch() != epoch { return None; }
             let (_, at) = frames::live(&f, &sim, id)?;
             let cell = sim.world.peek(FormId(id))?.cell?;
@@ -1216,7 +1264,7 @@ pub fn drive_player(
                 |motion|crate::t45_wear::Clock::source(motion.clone())));
             u.usage.leave_wanted = false;
             phys.world.remove_ref(u.plan.furniture);
-            control.pov = nvf_play::control::Pov::Third;
+            st.accepted_motion = None;
             st.source_just_closed = true;
             info!("F4PAPORT: entry -> worn; seated pose kept");
         }
@@ -1253,6 +1301,11 @@ pub fn drive_player(
         seat.power_frame_worn = true;
         let on=u.plan.frames.on;
         let old=st.wear_now.unwrap_or(on);
+        let closure_hold_drawn=source_motion.is_some() && playing && !u.usage.leave_wanted &&
+            st.wear_origin.is_some_and(|(id,anchor)|id==u.plan.furniture && anchor.pos==on.pos) &&
+            same_source_close_hold(prior_close,frame_count.0,on.pos,seat.hold,player.feet,
+                phys.player.as_ref().filter(|c|c.grounded && !c.swimming && c.ground_gap==Some(0.0))
+                    .map(|c|c.feet));
         let now = if ev == Some(UseEvent::GotOn) {
             on // The entry anchor is already in drawn units.
         } else {
@@ -1260,23 +1313,51 @@ pub fn drive_player(
                 .map(|_| phys.drawn_sink_of(FormId::PLAYER_REF.0));
             let rest = phys.player.as_ref().map_or(0., |c| c.gap);
             // No seat-release StepLift: do not apply the visual rise twice.
-            Frame{pos:wear_surface(player.feet,&mut st.wear_sink,current,rest),heading:player.heading}
+            Frame{pos:wear_surface(player.feet,&mut st.wear_sink,current,rest,closure_hold_drawn),heading:player.heading}
         };
         let delta = (Vec3::from_array(now.pos)-Vec3::from_array(old.pos)).truncate();
         let travel = crate::t45_wear::local_travel(delta, now.heading);
         let grounded=phys.player.as_ref().is_none_or(|c|c.grounded);
         let vertical=phys.player.as_ref().map_or(0.,|c|c.vertical_speed);
-        let move_intent=Vec2::new(intent.right,intent.forward);
+        let move_intent = push.filter(|_| phys.player.as_ref().is_some_and(|c| !c.swimming))
+            .map_or(Vec2::new(intent.right, intent.forward), |forward| Vec2::new(0., forward));
+        let incidental = contact.incidental && ev != Some(UseEvent::GotOn);
         let sprint=stance.as_deref().is_some_and(|x|x.sprinting&&x.sprint_share>=nvf_play::sprint::RUN_GAIT_FROM);
         let source_before=u.usage.leave_wanted.then(||wear.exit_observation_elapsed());
         let pose=if u.usage.leave_wanted { wear.exit_pair(dt) }
             else { wear.step(dt,travel,move_intent,intent.walk,sprint,intent.sneak,grounded,vertical,
-                if ev==Some(UseEvent::GotOn) { None } else { touchdown },
+                if ev==Some(UseEvent::GotOn) { None } else { touchdown }, incidental,
                 combat.as_deref(), &weapon, &control, time.delta_secs(), &mut audio) };
         if !u.usage.leave_wanted {
             seat.power_frame_run_cap = wear.run_cap();
-            seat.power_frame_crouch = wear.crouch_handoff(intent.sneak);
             seat.power_frame_landing_hold = grounded && wear.holds_landing_movement();
+            if pose.is_some() {
+                st.worn_motion = wear.motion(frame_count.0, who.reference, u.plan.furniture,
+                    travel, intent.sneak, grounded, incidental);
+            }
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var_os("F4PAPORT_QA_MOTION_TRACE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))) {
+                if let Some(m) = st.worn_motion {
+                    let request = (intent.forward, intent.right, contact.sneak_requested);
+                    if Some(request) != st.accepted_motion { st.accepted_motion = None; }
+                    let first = contact.input_accepted && st.accepted_motion.is_none();
+                    if first { st.accepted_motion = Some(request); }
+                    let distance = m.travel.length();
+                    let bearing = if distance > 0.001 { delta.x.atan2(delta.y) } else { f32::NAN };
+                    let speed = distance / time.delta_secs().max(f32::EPSILON);
+                    let height = phys.player.as_ref().map_or(0., |c| c.params.height);
+                    let hold = if seat.hold.is_some() || ev == Some(UseEvent::GotOn) { "closure" }
+                        else if held { "land" } else { "none" };
+                    info!(concat!("F4PAPORT MOTION {},{:08X},{:08X},{},{},{},{},{},{},{},{},",
+                        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:?},{}"),
+                        m.tick, m.wearer, m.frame, intent.forward, intent.right,
+                        control.view_heading(now.heading), now.heading, bearing, speed, delta.x, delta.y,
+                        contact.jump_requested, m.grounded, height, contact.sneak_requested, m.sneak,
+                        contact.air_seconds, contact.drop, vertical, m.incidental, m.impact.unwrap_or("none"),
+                        m.key, m.phase, hold, contact.input_accepted, first, control.weapon_out, control.pov, sprint);
+                }
+            }
         }
         body.2 = if u.usage.leave_wanted { Default::default() } else { wear.fists_status() };
         body.2.worn = true;
@@ -1379,7 +1460,8 @@ pub fn drive_player(
             if let (Some(anchor), Some((id, start)), Some(now)) = (u.plan.anchor, st.wear_origin, st.wear_now) {
                 let parked = anchor.carried(start.pos, start.heading, now.pos, now.heading);
                 if frames::park(&mut sim, *location, id, parked) {
-                    st.last_frame = Some((sim.world.created_epoch(), id));
+                    st.last_frame = sim.world.peek(FormId(id)).and_then(|r| r.cell)
+                        .map(|c| (sim.world.created_epoch(), id, parked, c.0));
                     info!("F4PAPORT: parked {id:08X} at {:?} yaw {}", parked.pos, parked.rot[2]);
                 }
             }
@@ -1507,23 +1589,53 @@ mod tests {
 
 #[cfg(test)]
 mod f4pa_support_tests {
-    use super::wear_surface;
+    use super::{same_source_close_hold,wear_surface};
     #[test]
     fn drawn_handoff_walk_air_exit() {
         let mut last=None;
-        assert_eq!(wear_surface([0.,0.,103.5],&mut last,Some(3.5),3.5),[0.,0.,100.]);
-        assert_eq!(wear_surface([1.,2.,110.],&mut last,Some(3.5),3.5),[1.,2.,106.5]);
-        assert_eq!(wear_surface([1.,2.,112.],&mut last,Some(-2.),3.5),[1.,2.,114.]);
-        assert_eq!(wear_surface([1.,2.,124.],&mut last,None,3.5),[1.,2.,126.]);
-        assert_eq!(wear_surface([2.,3.,105.],&mut last,Some(f32::NAN),3.5),[2.,3.,107.]);
-        assert_eq!(wear_surface([2.,3.,105.],&mut last,Some(4.),3.5),[2.,3.,101.]);
+        assert_eq!(wear_surface([0.,0.,103.5],&mut last,Some(3.5),3.5,false),[0.,0.,100.]);
+        assert_eq!(wear_surface([1.,2.,110.],&mut last,Some(3.5),3.5,false),[1.,2.,106.5]);
+        assert_eq!(wear_surface([1.,2.,112.],&mut last,Some(-2.),3.5,false),[1.,2.,114.]);
+        assert_eq!(wear_surface([1.,2.,124.],&mut last,None,3.5,false),[1.,2.,126.]);
+        assert_eq!(wear_surface([2.,3.,105.],&mut last,Some(f32::NAN),3.5,false),[2.,3.,107.]);
+        assert_eq!(wear_surface([2.,3.,105.],&mut last,Some(4.),3.5,false),[2.,3.,101.]);
+    }
+    #[test]
+    fn drawn_close_anchor_is_not_sunk_again_but_cache_is_unchanged() {
+        let drawn=[12.,23.,80.];
+        let mut last=None;
+        let sink=4.05;
+        assert_eq!(wear_surface(drawn,&mut last,Some(sink),3.5,true),drawn);
+        assert_eq!(last,Some(sink));
+        let raw=[drawn[0],drawn[1],drawn[2]+sink];
+        let recovered=wear_surface(raw,&mut last,Some(sink),3.5,false);
+        assert!((recovered[2]-drawn[2]).abs()<1.0e-5);
+        // A floor whose rendered surface is high must not raise the held anchor either.
+        assert_eq!(wear_surface(drawn,&mut last,Some(-2.),3.5,true),drawn);
+        assert_eq!(last,Some(-2.));
+    }
+    #[test]
+    fn only_matching_adjacent_held_anchor_is_already_drawn() {
+        let anchor=[12.,23.,80.];
+        let moved=[12.,23.,84.05];
+        assert!(same_source_close_hold(Some(70),71,anchor,Some(anchor),anchor,Some(anchor)));
+        for tick in [69,70,72] {
+            assert!(!same_source_close_hold(Some(70),tick,anchor,Some(anchor),anchor,Some(anchor)));
+        }
+        assert!(!same_source_close_hold(Some(u32::MAX),0,anchor,Some(anchor),anchor,Some(anchor)));
+        assert!(!same_source_close_hold(None,71,anchor,Some(anchor),anchor,Some(anchor)));
+        assert!(!same_source_close_hold(Some(70),71,anchor,None,anchor,Some(anchor)));
+        assert!(!same_source_close_hold(Some(70),71,anchor,Some(moved),anchor,Some(anchor)));
+        assert!(!same_source_close_hold(Some(70),71,anchor,Some(anchor),moved,Some(anchor)));
+        assert!(!same_source_close_hold(Some(70),71,anchor,Some(anchor),anchor,Some(moved)));
+        assert!(!same_source_close_hold(Some(70),71,anchor,Some(anchor),anchor,None));
     }
     #[test]
     fn repeated_reentry_has_no_accumulated_offset() {
         for floor in [4320.,4317.,4323.] {
             let mut last=None;
             for x in [0.,10.,20.] {
-                assert_eq!(wear_surface([x,3.,floor+3.5],&mut last,Some(3.5),3.5),[x,3.,floor]);
+                assert_eq!(wear_surface([x,3.,floor+3.5],&mut last,Some(3.5),3.5,false),[x,3.,floor]);
             }
         }
     }

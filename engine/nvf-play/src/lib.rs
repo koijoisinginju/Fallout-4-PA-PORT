@@ -84,6 +84,7 @@ pub mod shake;
 pub mod sprint;
 pub mod game_start;
 pub mod furniture;
+pub mod frame_menu;
 pub mod grab;
 pub mod hitvol;
 pub mod inertia;
@@ -479,6 +480,11 @@ impl Plugin for PlayPlugin {
         // Populate `fnv_game::mod_files` read roots before `SimState::new` and
         // `PostStartup` settings load so Stewie modular override folders
         // (`NVSE\Plugins\Tweaks\INIs\*.ini`, `GameSettings\*.ini`) are visible at start.
+        let exact_sim = app.world_mut().get_resource_mut::<script::PreparedStartup>()
+            .map(|mut p| p.take_sim(d));
+        if exact_sim.is_some() {
+            app.insert_resource(script_input::ModFileRootsReady);
+        }
         if !app.world().contains_resource::<script_input::ModFileRootsReady>() {
             if let Some(game_data) = app.world().get_resource::<nvf_assets::GameData>() {
                 script_input::init_mod_file_roots(game_data);
@@ -489,7 +495,7 @@ impl Plugin for PlayPlugin {
         game_files::note_load_order(d.lo);
         app.insert_resource(PlayWorld(d))
             .insert_resource(Location { world: d.world, interior: d.interior })
-            .insert_resource(sim::SimState::new(d.lo, d.schema, d.index))
+            .insert_resource(exact_sim.unwrap_or_else(||sim::SimState::new(d.lo, d.schema, d.index)))
             .init_state::<PlayState>()
             .add_message::<Travel>()
             .add_message::<OpenContainer>()

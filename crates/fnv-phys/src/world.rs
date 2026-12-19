@@ -220,6 +220,11 @@ pub struct Stats {
     pub quarantined_colliders: usize,
 }
 
+/// Opaque current native registration, not a frame or permission. Full Rapier
+/// generations are kept; consumers still need the matching renderer and World lifetime.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrameRegistration(Vec<(RigidBodyHandle, u128, Vec<(ColliderHandle, u128)>)>);
+
 /// State of one body, for readback (e.g. dynamic clutter positions).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct BodyState {
@@ -1110,6 +1115,54 @@ impl PhysWorld {
     /// Current state of each body of a reference, in object order.
     pub fn ref_bodies(&self, form_id: u32) -> Vec<BodyState> {
         self.refs.get(&form_id).into_iter().flatten().map(|&b| body_state(&self.w.bodies[b], self.k)).collect()
+    }
+
+    /// Exact currently held fixed bodies and contact leaves, in insertion order.
+    /// Reads native tags and handles without modifying the broad phase.
+    pub fn current_frame_registration(&self, form_id: u32) -> Option<FrameRegistration> {
+        let bodies = self.refs.get(&form_id)?;
+        if bodies.is_empty() || bodies.len() > 64 { return None; }
+        let mut roster = Vec::with_capacity(bodies.len());
+        let mut objects = std::collections::BTreeSet::new();
+        let mut seen = Vec::new();
+        for (i, &handle) in bodies.iter().enumerate() {
+            if bodies[..i].contains(&handle) { return None; }
+            let body = self.w.bodies.get(handle)?;
+            let owner @ Owner::Ref { form_id: found, object, .. } = Owner::decode(body.user_data)? else { return None; };
+            if found != form_id || owner.encode() != body.user_data || !objects.insert(object)
+                || !body.is_enabled() || !body.is_fixed() || !body.position().is_finite()
+            {
+                return None;
+            }
+            let children = body.colliders();
+            if children.is_empty() || children.len() > 128 || seen.len() + children.len() > 512 { return None; }
+            let mut leaves = Vec::with_capacity(children.len());
+            let mut segments = std::collections::BTreeSet::new();
+            for &leaf in children {
+                let child = self.w.colliders.get(leaf)?;
+                let segment = Owner::segment(child.user_data);
+                if seen.contains(&leaf) || !segments.insert(segment) || usize::from(segment) >= children.len()
+                    || child.parent() != Some(handle) || child.user_data != owner.encode_segment(segment)
+                    || !child.is_enabled() || child.is_sensor() || !child.position().is_finite()
+                    || child.collision_groups() == crate::actors::NO_CONTACTS
+                    || child.solver_groups() == crate::actors::NO_CONTACTS
+                {
+                    return None;
+                }
+                seen.push(leaf);
+                leaves.push((leaf, child.user_data));
+            }
+            roster.push((handle, body.user_data, leaves));
+        }
+        let owns = |v| matches!(Owner::decode(v), Some(Owner::Ref { form_id: id, .. }) if id == form_id);
+        if self.refs.iter().any(|(&id, hs)| id != form_id && hs.iter().any(|h| bodies.contains(h)))
+            || self.w.bodies.iter().any(|(h, b)| owns(b.user_data) && !bodies.contains(&h))
+            || self.w.colliders.iter().any(|(h, c)| (owns(c.user_data) || c.parent().is_some_and(|x| bodies.contains(&x)))
+                && !seen.contains(&h))
+        {
+            return None;
+        }
+        Some(FrameRegistration(roster))
     }
 
     /// Angular velocity (radians a second) of each body of a reference, in object order;

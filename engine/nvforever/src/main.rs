@@ -250,6 +250,7 @@ mod solid_cores;
 mod night_sky;
 mod start_times;
 mod sun_visibility;
+mod tesla_fx;
 mod weather_fx;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod weather_preview;
@@ -1392,7 +1393,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     let quality_benchmark = benchmark.as_ref().is_some_and(|job| job.quality().is_some());
     let _ = COMMAND_LINE.set(line);
     // Taking over a load: tell the old run at once that this run takes part (#1903).
-    let handoff_marked = args.handoff.as_deref().map(handoff::mark_started);
+    #[cfg(windows)]
+    let strict_handoff_requested=handoff::StrictChild::requested();
+    #[cfg(not(windows))]
+    let strict_handoff_requested=false;
+    let handoff_marked = args.handoff.as_deref().filter(|_| !strict_handoff_requested).map(handoff::mark_started);
     // On a processor with L3 domains of different sizes, the game's threads on the largest
     // (cpu_placement.rs): before any thread pool or other thread starts, so all of them
     // start there. Logged once the log is up.
@@ -1589,12 +1594,30 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     args.plugins.retain(|p| !p.eq_ignore_ascii_case(PLUGIN) && !p.eq_ignore_ascii_case("T45CenteredCamera.esp"));
     launcher_layers.retain(|p| !managed_mod_layer(p, &mods_dir)
         && !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("T45 Centered Camera")));
+    #[cfg(windows)]
+    let mut strict_child=match handoff::StrictChild::open(args.handoff.as_deref(),args.load.as_deref()) {
+        Ok(v)=>v, Err(e)=>return fail(format!("F4PAPORT successor intake: {e}")),
+    };
+    #[cfg(windows)]
+    if strict_child.is_some() && (mo2.is_some() || stock_benchmark || !args.play
+        || args.menu || args.host.is_some() || args.join.is_some() || args.load_refused.is_some()) {
+        return fail("F4PAPORT successor requires ordinary solo save startup".into());
+    }
     let mut selected_source_layer = None;
     let mut source_mount = None;
+    let mut armor_draft = None;
     let mut source_renderer = None;
+    let mut source_audio = None;
     let requested = std::env::var_os(fnv_install::fo4_port::EXPECTED_MANIFEST);
     if let Some(home) = fnv_install::EngineHome::user() {
-        match fnv_install::fo4_port::admit_source(&home.root, args.data()) {
+        #[cfg(windows)]
+        let checked_mount=match strict_child.as_mut() {
+            Some(s)=>s.mount(&home.root,args.data()).map(Some),
+            None=>fnv_install::fo4_port::admit_source(&home.root,args.data()),
+        };
+        #[cfg(not(windows))]
+        let checked_mount=fnv_install::fo4_port::admit_source(&home.root,args.data());
+        match checked_mount {
             Ok(None) => {}
             Ok(Some((candidate,layer,guard))) => {
                 if mo2.is_some() || stock_benchmark {
@@ -1603,15 +1626,25 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 if requested.as_ref().is_some_and(|s| s.to_str() != Some(candidate.manifest_digest.as_str())) {
                     return fail("F4PAPORT selection changed after Play. Start again.".into());
                 }
-                #[cfg(feature="f4paport-source-qa")]
-                if !args.no_sound || !args.no_music || !args.no_voice {
-                    return fail("F4PAPORT disposable QA requires --no-sound --no-music --no-voice.".into());
+                let catalog=match guard.checked_worn_catalog_role()
+                    .and_then(nvf_play::combat::worn_action::verify_worn_catalog) {
+                    Ok(v)=>v,
+                    Err(e)=>return fail(format!("F4PAPORT native motion roles: {e}")),
+                };
+                if let Err(e) = guard.checked_worn_exterior_role()
+                    .and_then(player_body::f4paport_exterior_role::activate)
+                {
+                    return fail(format!("F4PAPORT exterior motion role: {e}"));
                 }
+                nvf_play::combat::worn_action::install_worn_catalog(catalog);
                 source_mount = Some(guard);
                 let observer = match player_body::f4paport_source_runtime::authorized_renderer(candidate, args.data()) {
                     Ok(v) => v,
                     Err(e) => return fail(format!("F4PAPORT Raider renderer: {e}")),
                 };
+                // The /2 mount guard still pins the selected FO4 setting and both
+                // verified masters. Capture that root, not a legacy package.
+                source_audio = Some(fo4_port::SourceAudio::admitted(&home.root));
                 source_renderer = Some(observer);
                 launcher_layers.push(layer.clone());
                 args.plugins.push(PLUGIN.into());
@@ -1640,10 +1673,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             args.plugins.push(PLUGIN.into());
         }
     }
-    let opened = if stock_benchmark {
-        world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
+    let (opened, checked_source) = if stock_benchmark {
+        (world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n)), None)
     } else if mo2.is_some() {
-        world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n))
+        (world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n)), None)
     } else {
         let mut layered = fnv_install::plugins::layered_plugin_files(&launcher_layers, mods_dir.is_dir().then_some(mods_dir.as_path()));
         if let Some(package)=selected_source_layer.as_ref(){
@@ -1652,7 +1685,24 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             layered.insert(PLUGIN.to_ascii_lowercase(), package.join(PLUGIN));
         }
         let link_into = mods_dir.is_dir().then_some(mods_dir.as_path());
-        world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_layered(args.data(), &layered, link_into, n))
+        let file_of = |n: &str| fnv_install::plugins::plugin_path_layered(args.data(), &layered, link_into, n);
+        if source_mount.as_ref().is_some_and(|m|m.has_armor_inventory()) {
+            if args.host.is_some() || args.join.is_some() {
+                return fail("F4PAPORT armor inventory currently supports solo worlds only".into());
+            }
+            let mount=source_mount.take().expect("checked armor mount");
+            match world::open_inventory_plugins(&args.plugins,file_of,mount) {
+                Ok((opened,draft))=>{armor_draft=Some(draft);(opened,None)},
+                Err(e)=>return fail(e),
+            }
+        } else if let Some(mount) = source_mount.as_ref() {
+            match world::open_checked_source_plugins(&args.plugins, file_of, mount) {
+                Ok((opened, checked)) => (opened, Some(checked)),
+                Err(e) => return fail(e),
+            }
+        } else {
+            (world::open_plugins(&args.plugins, file_of), None)
+        }
     };
     pre_window.plugins = t0.elapsed().as_secs_f64();
     args.plugins = opened.plugins.iter().map(|p| p.name.clone()).collect();
@@ -1692,23 +1742,29 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(why) = &load_failed {
         eprintln!("load: {why}; opening the main menu");
     }
-    let pending = match args.load.clone() {
+    let (pending, legacy_armor) = match args.load.clone() {
         Some(name) => {
             let t0 = std::time::Instant::now();
-            let res = start_from_save(&name, &opened, &mut args, saves_dir.as_deref());
+            #[cfg(windows)]
+            let exact_input=strict_child.as_ref().map(handoff::StrictChild::save);
+            #[cfg(not(windows))]
+            let exact_input=None;
+            let res = start_from_save(&name, &opened, &mut args, saves_dir.as_deref(), armor_draft.is_some(), exact_input);
             pre_window.save = Some(t0.elapsed().as_secs_f64());
             match res {
-                Ok(p) => Some(p),
+                Ok((p, legacy)) => (Some(p), legacy),
                 Err(why) => {
+                    #[cfg(windows)]
+                    if strict_child.is_some() {return fail(format!("F4PAPORT successor refused saved input: {why}"));}
                     eprintln!("load: {why}; opening the main menu");
                     load_failed = Some(why);
                     args.load = None;
                     args.menu = true;
-                    None
+                    (None, None)
                 }
             }
         }
-        None => None,
+        None => (None, None),
     };
     // NVForever.ini's `[Archive] SArchiveList`, in place of the shipped base list (#1142).
     // Under `--mo2` the profile's list decides instead (below), so the INI's is not read at
@@ -1835,16 +1891,23 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             eprintln!("F4PAPORT VFS selected {relative}");
         }
     }
-    if let Some(guard)=source_mount {
-        if let Err(e)=guard.confirm() {return fail(format!("F4PAPORT mount: {e}"));}
+    if let Some(guard)=source_mount.as_ref() {
+        if let Err(e)=guard.check_mount() {return fail(format!("F4PAPORT mount: {e}"));}
         eprintln!("F4PAPORT /2 admission and VFS confirmed");
     }
-    // Once only, after the selected /2 package and its VFS mount have been validated.
+    if let Some(draft)=armor_draft.as_ref() {
+        let Some(package)=selected_source_layer.as_ref() else {return fail("armor inventory mount not selected".into());};
+        if let Err(e)=draft.verify_vfs(&game,package) {return fail(e);}
+    }
+    // Once only, after the selected package and its VFS mount have been validated.
     furniture::frames::admit(args.play, source_renderer.is_some(), fo4_port::active().is_some());
     // A damaged archive stops the start (owner 2026-10-25): the player is told which one
     // and why, and no save or world loads with its assets missing. A file inside a
     // readable archive that fails later is only that file's error.
     if let Some((why, text)) = damaged_archives(game.vfs.broken_archives()) {
+        // This startup is terminal; do not hold /2 ownership across the dialog.
+        drop(checked_source);
+        drop(source_mount);
         crash::tell_player_at_start(&text, args.handoff.is_some());
         return fail(why);
     }
@@ -1873,10 +1936,24 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         .is_some_and(|bytes| fnv_world::audio::parse_hnvse_merge_region_lists(&String::from_utf8_lossy(&bytes)));
     let t0 = std::time::Instant::now();
     let seed = args.weather_seed.unwrap_or(sky::DEFAULT_WEATHER_SEED);
-    let mut world = match WorldData::open(&args.esm_schema, opened, &args.world, bos_sources, hnvse_merge_region_lists, benchmarking.then_some(seed)) {
+    let mut world = match WorldData::open(&args.esm_schema, opened, &args.world, bos_sources,
+        hnvse_merge_region_lists, benchmarking.then_some(seed), checked_source) {
         Ok(w) => w,
         Err(e) => return fail(e),
     };
+    if let Some(owner) = &world.checked_stock_owner {
+        eprintln!("F4PAPORT /2 checked parsed owner {} REFR {:08X} -> FURN {:08X}",
+            owner.plugin.name, owner.frame, owner.base);
+    }
+    drop(source_mount); // Held through the real WorldData load-order winner check.
+    let armor_registry=match armor_draft {
+        Some(draft)=>match draft.bind(world.lo) {
+            Ok(registry)=>Some(std::sync::Arc::new(registry)),
+            Err(e)=>return fail(format!("F4PAPORT armor inventory loaded-world guard: {e}")),
+        },
+        None=>None,
+    };
+    let armor_fresh=args.play && !args.menu && args.load.is_none() && load_failed.is_none() && pending.is_none();
     pre_window.index = t0.elapsed().as_secs_f64();
     if let Some(s) = fos_start {
         if world.index.worldspaces.contains_key(&s.at) {
@@ -2204,13 +2281,43 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             Some(graphics::FrameTimes { every, cycle })
         }
     };
-    // A handoff's new run: the old run ends before this one's GPU device opens
-    // (handoff.rs).
-    if let Some(file) = args.handoff.as_deref() {
+    let inventory_validator=armor_registry.as_ref().map(furniture::frames::inventory_validator);
+    #[cfg(windows)]
+    if strict_child.is_none() && args.handoff.is_some() && pending.as_ref().is_some_and(|p|p.inventory.is_some()) {
+        return fail("F4PAPORT /3 successor lacks its authenticated lease handoff".into());
+    }
+    #[cfg(windows)]
+    let prepared_successor=if let Some(child)=strict_child.take() {
+        let (Some(d),Some(load),Some(validate),Some(catalog))=(play,pending.as_ref(),inventory_validator.as_ref(),armor_registry.as_ref())
+            else {return fail("F4PAPORT successor lacks exact software startup data".into());};
+        let manifest=match catalog.armor_handoff_offer() {
+            Ok(v)=>v.manifest_digest(), Err(e)=>return fail(format!("F4PAPORT successor mount: {e}")),
+        };
+        let preflight=match nvf_play::script::PreparedStartup::prepare(d,&game,load,validate,args.no_messages) {
+            Ok(v)=>v, Err(e)=>return fail(format!("F4PAPORT successor software preflight: {e}")),
+        };
+        if let Err(e)=child.authorize_graphics(manifest) {
+            return fail(format!("F4PAPORT successor did not gain publication authority: {e}"));
+        }
+        Some(preflight)
+    } else {None};
+    #[cfg(windows)]
+    let strict_predecessor_gone=prepared_successor.is_some();
+    #[cfg(not(windows))]
+    let strict_predecessor_gone=false;
+    if strict_predecessor_gone {
+        // Use the ordinary cold-start screen after the proved predecessor exit.
+        // Never open a stale PID or consume a legacy ready marker on this route.
+        args.handoff=None;
+    }
+    // Legacy handoff ordering remains unchanged. A /3 child already waited
+    // on the exact original process under the exclusive mount capability.
+    if let Some(file) = args.handoff.as_deref().filter(|_| !strict_predecessor_gone) {
         handoff::before_gpu(file);
     }
     let mut app = App::new();
     if let Some(observer) = source_renderer {
+        if let Some(audio) = source_audio { app.insert_resource(audio); }
         app.insert_resource(observer);
     }
     // A command for an entity that is gone is logged, not fatal (stray_commands.rs).
@@ -2529,6 +2636,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Cached models, actor parts and textures no live entity uses go after a grace time
     // (nvf_assets::release): otherwise every visited cell's GPU assets stay.
     .add_plugins(nvf_assets::AssetReleasePlugin)
+    .add_plugins(tesla_fx::CheckedFxPlugin)
     // Their keep limits follow the machine's RAM and GPU memory budget (memory_budget.rs).
     .add_plugins(memory_budget::MemoryBudgetPlugin)
     // wgpu's clean-up of finished GPU work on a thread of its own, not the render thread's
@@ -2665,6 +2773,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(hz) = args.physics_hz {
         app.insert_resource(nvf_play::phys_rate::ForcedRate(hz));
     }
+    if let (Some(registry),Some(validate))=(armor_registry,inventory_validator) {
+        furniture::frames::install_inventory(&mut app, registry, armor_fresh, legacy_armor, validate);
+    }
+    #[cfg(windows)]
+    if let Some(prepared)=prepared_successor {app.insert_resource(prepared);}
     if let Some(p) = pending {
         app.insert_resource(p);
     }
@@ -2747,7 +2860,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(creator_view::CreatorViewPlugin { light_scale: args.light_scale });
             // The Vigor Tester's machine: its camera and lights, the room behind it.
             app.add_plugins(vigor_view::VigorViewPlugin);
-            app.add_systems(Update, furniture::frames::command.after(nvf_play::console::ConsoleSet).in_set(nvf_play::PlaySet::Ui))
+            app.init_resource::<nvf_play::frame_menu::FrameMenu>()
+                .add_systems(Update, furniture::frames::menu::publish.after(nvf_play::activate::FrameMenuStage::Pick).before(nvf_play::activate::FrameMenuStage::Act))
+                .add_systems(Update, furniture::frames::command.after(nvf_play::console::ConsoleSet).in_set(nvf_play::PlaySet::Ui))
                 .add_systems(Update, furniture::frames::sync.after(world::stream).before(t45_wear::draw));
             app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, wrecks::WrecksPlugin, shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
             app.insert_resource(nvf_play::aim_zoom::Scope3d { on: args.scope_3d, lens: false });
@@ -3051,7 +3166,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         dlss_download::add(&mut app);
         quality_probe::register(&mut app);
         console_toggles::register(&mut app);
-        app.init_resource::<handoff::Handoff>().add_systems(Update, (handoff::leave, handoff::reveal.after(world::loading_gate), handoff::hold_restore.after(handoff::reveal)));
+        app.init_resource::<handoff::Handoff>();
+        app.add_systems(Update, (handoff::leave, handoff::reveal.after(world::loading_gate), handoff::hold_restore.after(handoff::reveal)));
         handoff::add_end_now(&mut app);
         // A load's new run lowers the old window's cover (handoff/cover.rs).
         app.add_systems(Last, handoff::lower_cover);
@@ -3120,7 +3236,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
 /// `--load <name>`: read the save in full for the plugins opened and start at its place
 /// (the world, cell, position, view, hour and weather of `args`); why not, when it cannot
 /// be loaded.
-fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, saves: Option<&std::path::Path>) -> Result<nvf_play::save::PendingLoad, String> {
+fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, saves: Option<&std::path::Path>, armor:bool,
+    exact:Option<(&std::path::Path,&[u8])>) -> Result<
+        (nvf_play::save::PendingLoad, Option<furniture::frames::legacy_save::Admission>),
+        String,
+    > {
     // `--mo2` with the profile's own saves: a bare name is looked up in the profile's
     // folder for reading only (main, `saves_dir`); a path is used as given. Writes always
     // use NVForever's own folder: this config is never put in the app (maintainer decision
@@ -3129,9 +3249,28 @@ fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, s
         Some(d) => nvf_play::save::SaveConfig::with_dir(Some(d.to_path_buf())),
         None => nvf_play::save::SaveConfig::default(),
     };
-    let path = cfg.path_of(name)?;
     let plugins: Vec<fnv_save::PluginEntry> = opened.plugins.iter().map(|p| fnv_save::PluginEntry { name: p.name.clone(), size: p.file_size }).collect();
-    let (mut header, body, order) = nvf_play::save::read_for_load(&path, &plugins).map_err(|e| format!("--load {name}: {e}"))?;
+    let (path, read)=match exact {
+        Some((p,bytes)) if armor=>(p.to_path_buf(),nvf_play::save::read_for_handoff_armor_bytes(p,bytes,&plugins)),
+        Some(_)=>return Err("F4PAPORT successor is missing a typed armor mount".into()),
+        None=>{
+            let p=cfg.path_of(name)?;
+            let result=nvf_play::save::read_for_load_with_inventory(&p,&plugins,armor);
+            (p,result)
+        }
+    };
+    let (mut header, body, order, inventory) = read.map_err(|e|format!("--load {name}: {e}"))?;
+    let legacy_armor = if armor && inventory.is_none() {
+        match furniture::frames::legacy_save::Admission::from_save(&header, &body, &plugins) {
+            Ok(admission) => Some(admission),
+            Err(reason) => {
+                eprintln!("F4PAPORT legacy inventory initialization refused: {reason}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // A save made with another load order: the place's FormIDs move to the current one; a
     // place in a plugin no longer loaded cannot be started in.
     if let Some(o) = &order {
@@ -3162,7 +3301,10 @@ fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, s
     }
     // Before the log is set up: straight to the output.
     eprintln!("load: {} ({}, level {}, {}): starting at {:?}", path.display(), header.player_name, header.level, header.location, pl);
-    Ok(nvf_play::save::PendingLoad { path, body, order })
+    Ok((
+        nvf_play::save::PendingLoad { path, body, order, inventory },
+        legacy_armor,
+    ))
 }
 
 /// The whole days a run starts on: the game's start clock (`--day`, else the plugins'), and

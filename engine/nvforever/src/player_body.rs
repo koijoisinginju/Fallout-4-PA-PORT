@@ -70,6 +70,7 @@ use crate::sky::{Sun, ARMS_LAYER, BODY_LAYER, SHADOW_LAYER};
 use crate::world::WorldRoot;
 use crate::view_sway::{SwayInput, SwayPose, ViewSway};
 use crate::weapon_lower::{LowerInput, WeaponLower};
+use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::math::Affine3A;
@@ -111,7 +112,7 @@ const TAG_GRIP: u32 = 45;
 const TAG_HOLSTER: u32 = 50;
 const TAG_EQUIP: u32 = 60;
 const TAG_ATTACK: u32 = 70; // + 0 level, + 1 up, + 2 down
-const TAG_RELOAD: u32 = 75;
+pub(crate) const TAG_RELOAD: u32 = 75;
 const TAG_FURNITURE: u32 = 80;
 /// How far a clip over another is lifted in priority, so it takes the bones it keys.
 const OVER_LIFT: i32 = 1000;
@@ -1064,6 +1065,8 @@ struct Drawn {
     /// One the first-person rig has its own of (arms, hands, gloves, the Pip-Boy): not
     /// seen while that rig's arms are up in front of the body.
     arm: bool,
+    // The stock upper-body owner, not a face, belt, backpack or stand-in arm.
+    transition_torso: bool,
 }
 
 /// Where a layer's time is after going round the repeated part of its clip, `start` to
@@ -2011,7 +2014,14 @@ mod f4paport_source_presenter;
 mod f4paport_source_presenter_rules;
 mod f4paport_source_raider_draw;
 pub(crate) mod f4paport_source_handoff_rules;
+pub(crate) use f4paport_source_handoff::{CommittedArmorWear,CommittedFrameArticulation};
 mod f4paport_source_handoff;
+mod f4paport_transition;
+pub(crate) mod f4paport_exterior_role;
+mod f4paport_view;
+mod f4paport_view_first;
+mod f4paport_view_rules;
+mod f4paport_view_sample;
 mod f4paport_v2_mesh;
 mod f4paport_v2_render_mesh;
 pub(crate) mod f4paport_v2_cache;
@@ -2056,11 +2066,31 @@ impl Plugin for PlayerBodyPlugin {
             .init_resource::<f4paport_v2_mount::LocalOverride>()
             .init_resource::<f4pa_head_v2::Override>()
             .init_resource::<f4paport_source_handoff::Journal>()
+            .init_resource::<f4paport_view::Session>()
+            .add_systems(PreUpdate, f4paport_view::restore.before(f4paport_source_handoff::restore))
+            .add_systems(PostUpdate, f4paport_view::solve_pose
+                .after(f4paport_source_handoff::resolve_frame)
+                .after(f4pa_head_v2::update)
+                .after(bevy::transform::TransformSystems::Propagate)
+                .before(f4paport_source_handoff::pose))
+            .add_systems(PostUpdate, f4paport_view::present.after(f4paport_source_handoff::pose)
+                .after(sync_dialogue_rig_visibility).before(VisibilitySystems::VisibilityPropagate))
+            .add_systems(PostUpdate, f4paport_view::filter_local.after(VisibilitySystems::CheckVisibility))
             .init_resource::<f4paport_source_handoff::ResolvedFrame>()
             .add_systems(PostUpdate, f4paport_source_handoff::resolve_frame.before(f4paport_source_handoff::pose))
             .add_systems(PreUpdate, f4paport_source_handoff::restore)
             .add_systems(PostUpdate, f4paport_source_handoff::pose.after(f4pa_head_v2::update)
                 .after(bevy::transform::TransformSystems::Propagate).before(VisibilitySystems::VisibilityPropagate))
+            // Plate projection consumes only the already committed native
+            // frame pose, not the legacy worn action or local camera overlay.
+            .add_systems(PostUpdate, crate::furniture::frames::draw_articulated_fitted
+                .after(f4paport_source_handoff::pose).after(crate::console_toggles::hide_f4pa_frame)
+                .before(VisibilitySystems::VisibilityPropagate)
+                .run_if(resource_exists::<crate::furniture::frames::InstalledCatalog>)
+                .run_if(resource_exists::<nvf_play::sim::SimState>))
+            .add_systems(PostUpdate, crate::furniture::frames::draw_worn_fitted
+                .after(f4paport_source_handoff::pose).before(VisibilitySystems::VisibilityPropagate)
+                .run_if(resource_exists::<nvf_play::sim::SimState>))
             .add_systems(PreUpdate, (f4paport_v2_mount::restore, f4pa_head_v2::restore))
             .add_systems(PostUpdate, f4paport_v2_mount::pose
                 .after(bevy::transform::TransformSystems::Propagate)
@@ -2351,7 +2381,27 @@ fn ensure_body(
         models.data.vfs.exists(F4PA_TRANSITION_SKELETON)
             && models.data.vfs.exists(F4PA_TRANSITION_BINDINGS),
     ) };
-    if state.body.as_ref().is_none_or(|b| b.worn != worn || b.rig_role != rig_role) || look_due || force_body {
+    // The source armor overlay attaches these exact hand accessories itself.
+    // A change of only this accessory must not retire the live Courier root:
+    // the source handoff cannot draw the new root before its face is bound.
+    let overlay_only = source_stock && furniture_use.source_courier_active()
+        && furniture_use.source_armor_worn() && !look_changed && weapon_mods == 0
+        && weapon.is_some_and(|id| {
+            let expected = match id.0 {
+                0x00004324 => "ARMABrassKnuckles",
+                0x00004354 => "ARMASpikedKnuckles",
+                _ => return false,
+            };
+            let Some(item) = world.actors.weapons.get(&id) else { return false };
+            let [addon] = item.addons.as_slice() else { return false };
+            !item.hide_backpack && item.model_for(true, 0).is_none()
+                && item.model_for(false, 0).is_none()
+                && world.actors.armors.get(addon).and_then(|a| a.edid.as_deref()) == Some(expected)
+                && worn.split_last().is_some_and(|(last, base)| {
+                    *last == id && state.body.as_ref().is_some_and(|b| b.worn.as_slice() == base)
+                })
+        });
+    if state.body.as_ref().is_none_or(|b| (!overlay_only && b.worn != worn) || b.rig_role != rig_role) || look_due || force_body {
         if look_due {
             *last_look = real.elapsed_secs();
             debug!("player body: the look changed; rebuilt");
@@ -2572,6 +2622,7 @@ fn ensure_body(
                 if let Some(warning) = weapon_zero_shapes_warning(rig.view, &path, shapes) {
                     warn!("{warning}");
                 }
+                commands.entity(holder).insert(f4paport_view_sample::Model { path:path.clone(), nodes:extra.clone() });
                 rig.animator.set_extra(extra);
             }
             None => warn!("player weapon {path}: model not loaded"),
@@ -2718,9 +2769,55 @@ fn part_mesh<'a>(u: &'a PartUse, index: usize, meshes: &'a Assets<Mesh>) -> &'a 
     u.meshes.get(index).and_then(|h| h.as_ref()).and_then(|h| meshes.get(h)).unwrap_or(&u.part.shapes[index].cpu)
 }
 
+/// Keep the same triangles the normal prepared draw has, not the unsplit
+/// CPU copy's hidden cap triangles. An ordinary draw keeps its original indices.
+fn resident_stock_transition_mesh(cpu: &Mesh, partitions: &[Partition]) -> Mesh {
+    let mut mesh = if partitions.iter().any(|p| p.cap) {
+        dismember_mesh(cpu, partitions, |p| !p.cap)
+    } else {
+        cpu.clone()
+    };
+    mesh.asset_usage |= RenderAssetUsages::MAIN_WORLD;
+    mesh
+}
+
+/// The transition reads posed vertices and referenced skin weights from
+/// these exact player draws after Bevy has uploaded them. Retain only these
+/// local meshes, without changing the shared model cache or other actors.
+fn retain_transition_meshes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show>, arms: &[bool]) {
+    for (i, s) in u.part.shapes.iter().enumerate() {
+        let read = if arms[i] {
+            s.skin.is_some() && s.name.as_deref().is_some_and(|name| {
+                fnv_actor::mesh::pipboy_sleeve(name).unwrap_or_else(|| is_first_person_shape(name))
+            })
+        } else {
+            show == Some(Show::Arms)
+        };
+        if !read || s.name.as_ref().is_some_and(|name| {
+            u.hidden_shapes.iter().any(|hidden| hidden.eq_ignore_ascii_case(name))
+        }) {
+            continue;
+        }
+        if let Some(h) = u.meshes[i].as_ref() {
+            // The appearance's morphs were added for this rig before spawn,
+            // so retain the override itself, not the un-morphed shape.
+            if let Some(mut mesh) = meshes.get_mut(h) {
+                mesh.asset_usage |= RenderAssetUsages::MAIN_WORLD;
+            }
+        } else if !meshes.get(&s.mesh).is_some_and(|mesh| {
+            mesh.asset_usage.contains(RenderAssetUsages::MAIN_WORLD)
+        }) {
+            // A split draw already retains its exact new indices. For an
+            // ordinary shared draw use the original CPU data instead of
+            // trying to recover it from a render-only asset after upload.
+            u.meshes[i] = Some(meshes.add(resident_stock_transition_mesh(&s.cpu, &s.partitions)));
+        }
+    }
+}
+
 /// Split mixed arm shapes of worn armour into two draws on the body skeleton.
 /// The arm draw can move to the shadow layer while the rest stays on the camera's layer.
-fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show>, armour: bool) -> Vec<bool> {
+fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show>, armour: bool, retain_transition: bool) -> Vec<bool> {
     let mut arms: Vec<_> = u.part.shapes.iter().map(|s| shape_shows(show, s.name.as_deref())).collect();
     if !armour || show != Some(Show::Arms) {
         return arms;
@@ -2731,8 +2828,12 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
             continue;
         }
         let cpu = part_mesh(u, si, meshes);
-        let arm_mesh = arm_partition_mesh(cpu, &s.partitions, true);
-        let body_mesh = arm_partition_mesh(cpu, &s.partitions, false);
+        let mut arm_mesh = arm_partition_mesh(cpu, &s.partitions, true);
+        let mut body_mesh = arm_partition_mesh(cpu, &s.partitions, false);
+        if retain_transition {
+            arm_mesh.asset_usage |= RenderAssetUsages::MAIN_WORLD;
+            body_mesh.asset_usage |= RenderAssetUsages::MAIN_WORLD;
+        }
         let (arm_parts, body_parts) = s.partitions.iter().cloned().partition(|p| !p.cap && first_person::is_arm_body_part(p.body_part));
         let mut arm_shape = s.clone();
         arm_shape.partitions = Arc::new(arm_parts);
@@ -2759,7 +2860,8 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
 fn build_rig_with_basis(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, a: &Appearance, view: View, shows: Option<&[Show]>, stock_basis: Option<(&PreparedSkeleton, bool)>, suit_phase: Option<(usize, f32)>, source_face: Option<&f4paport_head_ecs::Observer>) -> Result<Rig, String> {
     let skel = ctx.skeleton(&a.skeleton).ok_or_else(|| format!("skeleton {} not loaded", a.skeleton))?;
     let mut stats = crate::actors::ActorStats::default();
-    let mut uses = if view==View::Third && source_face.is_some_and(|o|o.render_package().is_some()) {
+    let source_third = view == View::Third && source_face.is_some_and(|o| o.render_package().is_some());
+    let mut uses = if source_third {
         crate::actors::part_uses_with_face_proof(a,world,ctx,&mut stats,true)
     } else {
         part_uses(a, world, ctx, &mut stats)
@@ -2862,7 +2964,7 @@ fn build_rig_with_basis(commands: &mut Commands, parent: Entity, world: &ActorWo
     // Capture the material-resolved torso before body_arm_shapes splits
     // mixed partitions into camera/shadow siblings. Both keep the original
     // CPU skin, so treating them as new garment sources double-counts it.
-    let source_torsos:Vec<_>=if view==View::Third && source_face.is_some_and(|o|o.render_package().is_some()) {
+    let source_torsos:Vec<_>=if source_third {
         uses.iter().filter(|(i,_)|{
             let p=&a.parts[*i];
             p.role=="armor" && world.actors.armors.get(&p.form)
@@ -2872,10 +2974,17 @@ fn build_rig_with_basis(commands: &mut Commands, parent: Entity, world: &ActorWo
     // Third person: per shape, whether the first-person rig takes its place.
     let arms: Vec<_> = uses
         .iter_mut()
-        .map(|(i, u)| {
+        .enumerate()
+        .map(|(slot, (i, u))| {
             let p = &a.parts[*i];
             let show = (view == View::Third).then(|| first_person::show(&world.actors, p)).flatten();
-            body_arm_shapes(u, &mut ctx.models.meshes, show, p.role == "armor")
+            let retain_transition = source_third && !hide[slot];
+            let meshes = &mut ctx.models.meshes;
+            let arms = body_arm_shapes(u, meshes, show, p.role == "armor", retain_transition);
+            if retain_transition {
+                retain_transition_meshes(u, meshes, show, &arms);
+            }
+            arms
         })
         .collect();
     let part_index: Vec<usize> = uses.iter().map(|(i, _)| *i).collect();
@@ -2954,7 +3063,11 @@ fn build_rig_with_basis(commands: &mut Commands, parent: Entity, world: &ActorWo
         }
     }
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
-        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p], arm: arms[p][s] })
+        .map(|((&entity, &p), &s)| Drawn {
+            entity, head: hide[p], arm: arms[p][s],
+            transition_torso: view == View::Third && !hide[p] && !arms[p][s]
+                && first_person::show(&world.actors, &a.parts[part_index[p]]) == Some(Show::Arms),
+        })
         .collect();
     let mut spawned_forms: Vec<FormId> = Vec::new();
     for &p in &spawned.part_of {
@@ -4530,7 +4643,9 @@ fn drive_body(
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, mut toddler): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Option<ResMut<nvf_play::player::PlayerToddler>>),
+    (mut driven, parents, mut toddler, mut presentation, frame_count, held_models):
+        (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Option<ResMut<nvf_play::player::PlayerToddler>>,
+        ResMut<f4paport_view::Session>, Res<bevy::diagnostic::FrameCount>, Query<&f4paport_view_sample::Model>),
 ) {
     let state = &mut *state;
     // Photo mode's Hide Player: no rig is drawn (the shadow stays).
@@ -4544,9 +4659,16 @@ fn drive_body(
     }
     anim.drawing = false;
     anim.holstering = false;
+    // Scoped D receipts do not grant non-fist access to the generic branch.
+    anim.worn_action.begin_frame(furniture.2.worn);
     anim.t45_bare_fists_only = furniture.2.worn;
+    let source_view = use_state.source_courier_active();
+    presentation.begin(frame_count.0);
+    if furniture.2.worn && (!source_view || state.body.is_none() || death.down() || knock.ragdolled()) {
+        anim.worn_action.invalidate();
+    }
     state.head_eye = None;
-    let own_body = state.first_person_body;
+    let own_body = state.first_person_body && !source_view;
     let seat_look = std::mem::take(&mut seat.look);
     let Some(body) = state.body.as_mut() else {
         player.body_eye = None;
@@ -4781,7 +4903,35 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: (third_view || own_body) && !state.out_of_view, head: third_view, arms: true, weapon: true }, false, hidden);
+        // Keep the backing pose for observers. At the local eye the joined
+        // stock outfit and open frame give way to the dedicated worn view.
+        // No camera writes, no stock first-person rig over the interaction.
+        if source_view {
+            let arms_fov = first_fov.0.as_ref().and_then(|x| x.0)
+                .or_else(||first_fov.1.as_ref().map(|x|x.viewmodel_fov)).unwrap_or(FIRST_PERSON_FOV);
+            presentation.start(hidden || state.out_of_view, arms_fov, furniture.2);
+            if furniture.2.worn {
+                // Only the effective movement intent can tell us whether standing up succeeded.
+                let motion=use_state.worn_motion().filter(|x| !swimming && x.tick==frame_count.0 &&
+                    x.wearer==FormId::PLAYER_REF.0 && use_state.wear_draw().is_some_and(|v|v.0==x.frame));
+                // A consumed last throw/place still needs its admitted tail.
+                // Keep m.weapon unchanged for normal stock fists/equipment.
+                let presented_weapon = m.weapon.or_else(|| anim.has_worn_empty_tail().then_some(FormId(0x1f4)));
+                if let (Some(x),Some(id))=(motion,presented_weapon) {
+                    let stamp=use_state.source_draw_clock(frame_count.0).map(|(stamp,_,_,_)|stamp);
+                    presentation.owner(stamp,body.third.root,&mut anim);
+                    anim.worn_action.set_female(body.female);
+                    if let Some(record)=anim.worn_request(x.wearer,x.frame,id.0,m.weapon_mods,
+                        third_view,control.weapon_out,control.aiming,x.sneak,dt) {
+                        let worn_stance = if x.sneak { Stance::Sneak } else { Stance::Stand };
+                        presentation.sample(record,body,m,&mut ctx,&held_models,worn_stance,player.pitch,&mut anim);
+                    }
+                } else {
+                    anim.worn_action.invalidate();
+                }
+            }
+        }
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: (third_view || own_body || source_view) && !state.out_of_view, head: third_view || source_view, arms: true, weapon: true }, false, hidden);
         return;
     }
     if body.third.furniture.take().is_some() {
@@ -5655,6 +5805,27 @@ mod tests {
         let body = arm_partition_mesh(&mesh, &partitions, false);
         assert_eq!(first_person.indices().unwrap().iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
         assert_eq!(body.indices().unwrap().iter().collect::<Vec<_>>(), [6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn resident_transition_draw_preserves_normal_indices_and_removes_caps() {
+        use bevy::mesh::{Indices, PrimitiveTopology};
+
+        let mut stock = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        stock.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 6]);
+        stock.insert_indices(Indices::U32(vec![3, 4, 5, 0, 1, 2]));
+        let torso = Partition { body_part: 0, cap: false, indices: vec![0, 1, 2] };
+        let cap = Partition { body_part: 203, cap: true, indices: vec![3, 4, 5] };
+
+        let ordinary = resident_stock_transition_mesh(&stock, std::slice::from_ref(&torso));
+        let with_caps = resident_stock_transition_mesh(&stock, &[torso, cap]);
+        assert_eq!(ordinary.indices().unwrap().iter().collect::<Vec<_>>(), [3, 4, 5, 0, 1, 2]);
+        assert_eq!(with_caps.indices().unwrap().iter().collect::<Vec<_>>(), [0, 1, 2]);
+        for retained in [ordinary, with_caps] {
+            assert!(retained.asset_usage.contains(RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD));
+            assert_eq!(retained.attribute(Mesh::ATTRIBUTE_POSITION), stock.attribute(Mesh::ATTRIBUTE_POSITION));
+        }
+        assert_eq!(stock.asset_usage, RenderAssetUsages::RENDER_WORLD);
     }
 
     #[test]

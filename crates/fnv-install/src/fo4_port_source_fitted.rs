@@ -43,6 +43,7 @@ pub struct FittedInputs {
     pub meshes:[FittedMesh;3],
     pub frame_basis_document:Vec<u8>,
     pub native_pair_document:Vec<u8>,
+    pub armor_worn_local13:Option<Vec<u8>>,
     pub diffuse:[Vec<u8>;3], // hand neutral, shared torso/collar, cuffs
     pub normal:[Vec<u8>;2],  // native hand and cuff BC5 unpacking
     pub tint:[Vec<u8>;3],    // hands, torso, collar; never cuffs
@@ -147,6 +148,7 @@ impl FittedInputs {
             meshes:[load_mesh(0)?,load_mesh(1)?,load_mesh(2)?],
             frame_basis_document:read("inner-worn-skin.json",16<<20)?,
             native_pair_document:read("paired-poses.json",128<<20)?,
+            armor_worn_local13:None,
             diffuse:[image("worn-skin/hand-color.png",2048,2048)?,
                 image("mesh-cache/image-006.png",640,640)?,image("mesh-cache/image-008.png",2048,2048)?],
             normal:[image("mesh-cache/image-004.png",2048,2048)?,image("mesh-cache/image-009.png",1024,1024)?],

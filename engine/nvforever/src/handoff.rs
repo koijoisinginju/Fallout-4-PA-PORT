@@ -83,6 +83,14 @@
 //! <s> s; ending this one`, `load: the new run ended (<status>) before it was ready[:
 //! <why>]; staying`.
 
+#[cfg(windows)]
+#[allow(dead_code)] // reviewed component; no live call sites yet
+mod f4paport_transport;
+#[cfg(windows)]
+mod f4paport_strict;
+#[cfg(windows)]
+pub(crate) use f4paport_strict::StrictChild;
+
 use bevy::ecs::system::NonSendMarker;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -233,6 +241,10 @@ enum Leaving {
     Covered(Option<LoadRequest>, u32),
     #[cfg(not(target_os = "android"))]
     Waiting(Successor),
+    #[cfg(windows)]
+    WaitingStrict(f4paport_strict::StrictWaiting),
+    #[cfg(windows)]
+    StrictAbortHeld(f4paport_strict::StrictWaiting),
     /// The new run is up: this one ends after this frame's `Last` ([`EndNow`]).
     HandedOver,
 }
@@ -251,6 +263,8 @@ impl Handoff {
             Leaving::Covered(..) | Leaving::HandedOver => true,
             #[cfg(not(target_os = "android"))]
             Leaving::Waiting(_) => true,
+            #[cfg(windows)]
+            Leaving::WaitingStrict(_) | Leaving::StrictAbortHeld(_) => true,
             _ => false,
         }
     }
@@ -349,6 +363,7 @@ pub fn leave(
     #[cfg(not(target_os = "android"))]
     mut winit: ResMut<WinitSettings>,
     _main_thread: NonSendMarker,
+    #[cfg(windows)] armor: Option<Res<crate::furniture::frames::InstalledCatalog>>,
 ) {
     let handoff = &mut *handoff;
     let why = refused.read().last().map(|r| r.0.clone());
@@ -400,6 +415,32 @@ pub fn leave(
                     Err(error) => { warn!("load: {error}; staying"); uncover.write(Uncover); }
                 }
             }
+            #[cfg(windows)]
+            if let (Some(catalog),Some(load))=(armor.as_deref(),r.as_ref()) {
+                let args=new_run_args(&keep,Some(load),window.single().ok().map(|(e,w)|placement(w,e)),&file);
+                let strict=std::env::current_exe().map_err(|e|e.to_string()).and_then(|exe| {
+                    let mut cmd=std::process::Command::new(exe);
+                    cmd.args(&args);
+                    remove_driving_aids(&mut cmd,std::env::vars_os().map(|(key,_)|key));
+                    f4paport_strict::StrictWaiting::launch(&mut cmd,catalog,&load.path,winit.clone())
+                });
+                match strict {
+                    Ok(Some(s)) => {
+                        info!("load: the armor successor is validating the exact save");
+                        *winit=WinitSettings { focused_mode:UpdateMode::reactive_low_power(WAIT_TICK),
+                            unfocused_mode:UpdateMode::reactive_low_power(WAIT_TICK) };
+                        *h=Leaving::WaitingStrict(s);
+                        return;
+                    }
+                    Ok(None) => {} // An ordinary save retains the stock path.
+                    Err(e) => {
+                        tell_player(&e);
+                        warn!("load: armor handoff refused: {e}; staying");
+                        uncover.write(Uncover);
+                        return;
+                    }
+                }
+            }
             #[cfg(not(target_os = "android"))]
             let started = {
                 let mut args = new_run_args(&keep, r.as_ref(), window.single().ok().map(|(e, w)| placement(w, e)), &file);
@@ -409,6 +450,8 @@ pub fn leave(
                     .and_then(|exe| {
                         let mut cmd = std::process::Command::new(&exe);
                         cmd.args(&args);
+                        #[cfg(windows)]
+                        cmd.env_remove(f4paport_transport::CHILD_TOKEN);
                         // The whole line, so a report shows what the new run was given (#1903).
                         info!("load: the new run's command line: {} {}", exe.display(), args.join(" "));
                         remove_driving_aids(&mut cmd, std::env::vars_os().map(|(key, _)| key));
@@ -428,6 +471,41 @@ pub fn leave(
                     uncover.write(Uncover);
                 }
             }
+        }
+        #[cfg(windows)]
+        Leaving::WaitingStrict(mut s) => {
+            // Do not test legacy .gpu/.ready files or give_up() on this route.
+            // A later in-flight write must finish before old retires.
+            if writes.busy() {
+                if s.expired() {
+                    let e="F4PAPORT handoff expired while waiting for the old save writer";
+                    tell_player(e); warn!("load: {e}; staying");
+                    if matches!(s.cancel_and_confirm(),Ok(true)) { *winit=s.settings.clone(); uncover.write(Uncover); }
+                    else { *h=Leaving::StrictAbortHeld(s); }
+                } else { *h=Leaving::WaitingStrict(s); }
+                return;
+            }
+            match s.poll() {
+                Ok(true) => {
+                    info!("load: verified armor software preflight consumed commit; ending original session");
+                    *h=Leaving::HandedOver;
+                    exit.write(AppExit::Success);
+                }
+                Ok(false) => *h=Leaving::WaitingStrict(s),
+                Err(e) => {
+                    tell_player(&e); warn!("load: armor handoff failed before commit: {e}; staying");
+                    if matches!(s.cancel_and_confirm(),Ok(true)) { *winit=s.settings.clone(); uncover.write(Uncover); }
+                    else { *h=Leaving::StrictAbortHeld(s); }
+                }
+            }
+        }
+        #[cfg(windows)]
+        Leaving::StrictAbortHeld(mut s) => {
+            // Each check is nonblocking. Never uncover until exact process death
+            // has been verified, and never implicitly grant this child on timeout.
+            if matches!(s.cancelled_child_ended(),Ok(true)) {
+                *winit=s.settings.clone(); uncover.write(Uncover);
+            } else { *h=Leaving::StrictAbortHeld(s); }
         }
         #[cfg(not(target_os = "android"))]
         Leaving::Waiting(mut s) => {

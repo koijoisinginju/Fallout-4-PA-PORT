@@ -21,6 +21,9 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
+mod checked_source_owner;
+pub(crate) mod checked_armor_catalog;
+
 /// Base object types drawn as static models. NPCs and creatures are assembled from parts
 /// (`actors.rs`); sounds and idle markers have no model. PROJ: placed mines and charges
 /// (PGRE), drawn with their projectile's model (`nvf_play::mines`).
@@ -45,6 +48,8 @@ pub struct WorldData {
     /// Plugins left out of the load order, one line each ([`open_plugins`]); logged once
     /// the log is up.
     pub dropped_plugins: Vec<String>,
+    /// Verified raw /2 winner identity, not a placed/loaded World authority.
+    pub(crate) checked_stock_owner: Option<checked_source_owner::StockOwner<'static>>,
 }
 
 /// The plugins of a load order, opened, and a line for each one left out.
@@ -60,13 +65,78 @@ pub struct OpenedPlugins {
 /// copy, past the 255th (`fnv_esm::loadorder::drop_unloadable`). The game goes on without
 /// them; a line for each is printed now (the log is not up yet) and kept for the log.
 pub fn open_plugins(names: &[String], file_of: impl Fn(&str) -> PathBuf) -> OpenedPlugins {
+    open_plugins_using(names, |n| EsmPlugin::open(file_of(n)))
+}
+
+/// Holds the original guarded mount until the actual world LoadOrder proves
+/// that the same parsed object owns the stock frame. It does not admit parts.
+pub(crate) struct CheckedSourceEsp<'a> {
+    _mount: &'a fnv_install::fo4_port::source_contract::activation::MountGuard,
+    header: fnv_esm::Record,
+}
+
+pub(crate) fn open_checked_source_plugins<'a>(
+    names: &[String],
+    file_of: impl Fn(&str) -> PathBuf,
+    mount: &'a fnv_install::fo4_port::source_contract::activation::MountGuard,
+) -> Result<(OpenedPlugins, CheckedSourceEsp<'a>), String> {
+    let (opened, header) = open_owned_source_plugins(
+        names, |name| EsmPlugin::open(file_of(name)), "F4PAPORT /2",
+        || checked_source_owner::parse_owned(mount.checked_esp()?),
+    )?;
+    Ok((opened, CheckedSourceEsp { _mount: mount, header }))
+}
+
+/// The same final plugin-order constructor as WorldData, without constructing a World.
+fn startup_load_order(plugins: &[EsmPlugin]) -> Result<LoadOrder<'_>, String> {
+    LoadOrder::new(plugins).map_err(|e| e.to_string())
+}
+
+pub(crate) fn open_inventory_plugins(
+    names:&[String], file_of:impl Fn(&str)->PathBuf,
+    mount:fnv_install::fo4_port::source_contract::activation::MountGuard,
+)->Result<(OpenedPlugins,checked_armor_catalog::Draft),String> {
+    let (plugin,draft)=checked_armor_catalog::Draft::prepare(mount)?;
+    let (opened,_)=open_owned_source_plugins(names,|name|EsmPlugin::open(file_of(name)),"F4PAPORT armor inventory",||Ok(plugin))?;
+    if !opened.dropped.is_empty() {return Err("armor inventory requires all named plugins".into());}
+    Ok((opened,draft))
+}
+
+fn open_owned_source_plugins(
+    names: &[String],
+    mut peer: impl FnMut(&str) -> Result<EsmPlugin, fnv_esm::EsmError>,
+    lane: &str,
+    parse: impl FnOnce() -> Result<EsmPlugin, String>,
+) -> Result<(OpenedPlugins, fnv_esm::Record), String> {
+    // A name selects an opening route only. It is never a proof of origin.
+    if names.iter().filter(|name| name.eq_ignore_ascii_case(fnv_install::fo4_port::PLUGIN)).count() != 1 {
+        return Err(format!("{lane} requires exactly one selected ESP"));
+    }
+    let parsed = parse()?;
+    let header = parsed.header_record().clone();
+    let mut parsed = Some(parsed);
+    let opened = open_plugins_using(names, |n| {
+        if n.eq_ignore_ascii_case(fnv_install::fo4_port::PLUGIN) {
+            Ok(parsed.take().expect("one checked ESP route"))
+        } else {
+            peer(n)
+        }
+    });
+    if !opened.plugins.iter().any(|p| checked_source_owner::same_parse(&header, p)) {
+        return Err(format!("{lane} checked ESP did not survive load-order filtering"));
+    }
+    Ok((opened, header))
+}
+
+fn open_plugins_using(
+    names: &[String], mut open: impl FnMut(&str) -> Result<EsmPlugin, fnv_esm::EsmError>,
+) -> OpenedPlugins {
     let mut dropped = Vec::new();
     let mut plugins = Vec::with_capacity(names.len());
     for n in names {
         // The file whatever its case on disk (a case-sensitive copy may hold
         // `deadmoney.esm`; #995); the plugin keeps the name the load order gives it.
-        let path = file_of(n);
-        match EsmPlugin::open(path) {
+        match open(n) {
             Ok(mut p) => {
                 p.name = n.clone();
                 plugins.push(p)
@@ -114,12 +184,15 @@ impl WorldData {
         bos_sources: Vec<(String, String)>,
         merge_region_lists: bool,
         bos_seed: Option<u64>,
+        checked_source: Option<CheckedSourceEsp<'_>>,
     ) -> Result<WorldData, String> {
         let schema: &'static EsmSchema =
             Box::leak(Box::new(EsmSchema::load_dir(schema_dir).map_err(|e| format!("{}: {e}", schema_dir.display()))?));
         let OpenedPlugins { plugins, dropped: dropped_plugins } = opened;
         let plugins: &'static [EsmPlugin] = Box::leak(plugins.into_boxed_slice());
-        let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).map_err(|e| e.to_string())?));
+        let lo: &'static LoadOrder<'static> = Box::leak(Box::new(startup_load_order(plugins)?));
+        let checked_stock_owner = checked_source.as_ref()
+            .map(|source| checked_source_owner::prove(lo, &source.header)).transpose()?;
         let mut built = WorldIndex::build(lo, schema);
         if merge_region_lists {
             built.set_merge_region_lists(true);
@@ -143,7 +216,8 @@ impl WorldData {
         let w = index.world_by_name(world).ok_or_else(|| format!("no worldspace {world}"))?;
         let imposters: &'static ImposterRegions = Box::leak(Box::new(ImposterRegions::build(lo, schema)));
         let weather_regions: &'static [fnv_world::sky::RegionWeather] = Box::leak(fnv_world::sky::region_weathers(lo, schema).into_boxed_slice());
-        let mut data = WorldData { lo, schema, index, world: w.form_id, persistent_by_grid: HashMap::new(), imposters, weather_regions, dropped_plugins };
+        let mut data = WorldData { lo, schema, index, world: w.form_id, persistent_by_grid: HashMap::new(),
+            imposters, weather_regions, dropped_plugins, checked_stock_owner };
         data.set_world(w.form_id);
         Ok(data)
     }

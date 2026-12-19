@@ -33,8 +33,20 @@ def run(a):
     h=lambda b:sha256(b).hexdigest()
     need(nd["files"]["paired-poses.json"]==h(previous),"Fresh stock clip payload identity changed")
     rows=json.loads(previous); bank=rows["clips"]
+    # Only the relative native playhead expands. Retain the independent
+    # 14-action reviewed bank and its absolute startup/skin witnesses.
+    extra = {"crouch_run" + suffix: 23 for suffix in (
+        "", "_forwardright", "_right", "_backwardright", "_backward",
+        "_backwardleft", "_left", "_forwardleft")}
+    extra.update(jump_walk=13, jump_run=16, fall_walk=61, fall_run=61,
+                 land_walk=30, land_run=16)
+    total_rows = sum(len(b["frames"]) for b in bank.values())
     need(rows["schema"]==1 and len(set(rows["native_bones"]))==len(rows["native_bones"])==64 and
-         len(bank)==75 and sum(len(b["frames"]) for b in bank.values())==4369,
+         len(bank)==75+len(extra) and total_rows==4369+sum(extra.values()) and
+         all(k in bank and len(bank[k]["frames"])==n and
+             len(bank[k]["root_motion_floor"])==n and
+             all(len(row)==4 and all(map(math.isfinite,row)) for row in bank[k]["root_motion_floor"])
+             for k,n in extra.items()),
          "Wrong native clip matrix roster")
     need(all(math.isfinite(k["duration"]) and 0<k["duration"]<=16 and
              abs(k["duration"]*30-(len(k["native_frame"])-1))<.001 and
@@ -54,7 +66,7 @@ def run(a):
          and proof["frozen_review_numerical_proof"]["verified_integer_frames"]==62,"Wrong fresh reviewed phase")
     payload=_encode(wc);a0=typed(payload); names=wc.names
     sem=semantic(a0,names,proof["closed_frame_rig"])
-    axes=axis_replay(a0,names,previous)
+    axes=axis_replay(a0,names,previous,same_job_sha=nd['files']['paired-poses.json'])
     decoded={f:dict(zip(names,map(matrix,row),strict=True)) for f,row in zip(FRAMES,a0,strict=True)}
     vals={}
     for i in (18,19,20):
@@ -81,7 +93,7 @@ def run(a):
     a.out.mkdir()
     with (a.out/BLOB).open("xb") as f:f.write(payload)
     report={"schema":"f4paport.same-job-native-pair-and-startup/1","installable":False,"mount_allowed":False,
-            "continuous_runtime_live_proven":False,"relative_native_clips":{"count":75,"rows":4369,"sha256":h(previous)},
+            "continuous_runtime_live_proven":False,"relative_native_clips":{"count":len(bank),"rows":total_rows,"sha256":h(previous)},
             "reviewed_absolute_startup":{"sha256":h(payload),"native_roster":110,"rows":18,
                "frames":list(FRAMES),"negative_cases":bad,"first_step_swing":False,"max_f32_bind_error_u":{k:max(v.values()) for k,v in vals.items()},
                "f253_u":{k:v[253.] for k,v in vals.items()},"f263_u":{k:v[263.] for k,v in vals.items()},

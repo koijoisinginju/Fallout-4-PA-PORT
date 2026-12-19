@@ -169,6 +169,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         overrides: Arc::default(),
         active_clip: None,
         head: None,
+        worn_head: None,
         eye_local: Vec3::ZERO,
         looking: None,
         camera: None,

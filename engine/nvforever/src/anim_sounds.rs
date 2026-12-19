@@ -67,7 +67,8 @@ use nvf_assets::anim_play::{BlendPlayer, Clip};
 use nvf_play::doors::DoorSound;
 use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, BodySet};
-use nvf_play::combat::{is_dead, ActorHit};
+use nvf_play::combat::{is_dead, ActorHit, WeaponAnim};
+use nvf_play::combat::worn_action::Record;
 use nvf_play::script::ScriptState;
 use nvf_play::sfx::{ActorSound, KeyedSound, PlaySound, SecondListener, Sfx, SoundSource};
 use fnv_actor::anim_sounds::{creature_key_type, creature_sound, creature_sound_type_name, creature_sounds, pick_creature_sound, CreatureSound};
@@ -272,6 +273,44 @@ struct Heard<'a> {
 /// clip may have just started. A clip played `once` that went back has been started
 /// again (a round-by-round reload restarts its clip at `Hit` for the next round): heard
 /// from its start, not round its end.
+/// Only the actual drawn active/companion pair may publish the reload origin's sound.
+pub(crate) fn confirmed_worn_reload(world: &mut World, r: &Record, active: &Clip, peer: &Clip) {
+    if world.get_resource::<Time<Virtual>>().is_some_and(|t| t.is_paused()) { return; }
+    let Some(span) = world.get_resource_mut::<WeaponAnim>()
+        .and_then(|mut anim| anim.take_confirmed_worn_reload_audio(r)) else { return };
+    let clip = if r.third_person == r.clock_third_person { active } else { peer };
+    let from = span.from.map(|t| t + clip.start);
+    let end = span.to + clip.start;
+    if from.is_some_and(|t| t >= end) { return; }
+    let keys = reload_edids(clip, from, end).collect::<Vec<_>>();
+    if keys.is_empty() || !world.contains_resource::<AnimSounds>() { return; }
+    world.resource_scope(|world, mut s: Mut<AnimSounds>| {
+        let Some(sfx) = world.get_resource::<Sfx>() else { return };
+        build(&mut s, sfx);
+        let queue = keys.into_iter().filter_map(|(ordinal, edid)| {
+            s.counts.reload_keys += 1;
+            let sound = s.sound(edid);
+            if crate::fo4_port::trace_sound() {
+                info!("F4PAPORT_RELOAD generation={} owner={:08X} serial={} form={:08X}:{} profile={} origin={} clock={} from={:?} to={} ordinal={} key={} found={}",
+                    span.generation, r.wearer, r.serial, r.form, r.mask, r.profile,
+                    if r.clock_third_person { "3P" } else { "1P" }, r.clock_route,
+                    span.from, span.to, ordinal, edid, sound.is_some());
+            }
+            sound
+        }).collect::<Vec<_>>();
+        if let Some(mut out) = world.get_resource_mut::<Messages<PlaySound>>() {
+            for sound in queue { out.write(PlaySound { sound, at: None }); }
+        }
+    });
+}
+
+fn reload_edids(clip: &Clip, from: Option<f32>, end: f32) -> impl Iterator<Item = (usize, &str)> {
+    clip.text_keys.iter().enumerate().filter_map(move |(n, (at, key))| {
+        if *at > end || !from.map_or(*at >= clip.start, |t| *at > t) { return None; }
+        match parse(key) { Some(KeySound::Sound(edid)) => Some((n, edid)), _ => None }
+    })
+}
+
 fn keys_of<'a>(last: &HashMap<Playing, f32>, seen: &mut Vec<(Playing, f32)>, playing: Playing, clip: &'a Clip, now: f32, once: bool) -> Vec<&'a str> {
     seen.push((playing, now));
     let from = match last.get(&playing) {
@@ -460,32 +499,60 @@ fn player_keys(
     mut out: MessageWriter<PlaySound>,
     mut seen: Local<Vec<(Playing, f32)>>,
     mut paired_cursor: Local<bevy::ecs::message::MessageCursor<crate::fo4_port::Cue>>,
-    (f4pa, cues, mut fo4_audio): (
-        Option<Res<crate::furniture::PlayerUse>>, Option<Res<crate::fo4_port::TransitionSounds>>,
+    player_use: Option<Res<crate::furniture::PlayerUse>>,
+    (seat, cues, mut fo4_audio): (
+        Option<Res<nvf_play::furniture::PlayerSeat>>, Option<Res<crate::fo4_port::TransitionSounds>>,
         Option<ResMut<Messages<crate::fo4_port::Cue>>>,
     ),
 ) {
-    let (Some(sfx), Some(body), Some(player)) = (sfx, body, player) else { return };
+    let (Some(sfx), Some(player)) = (sfx, player) else { return };
     let s = &mut *s;
     build(s, &sfx);
     s.now = time.elapsed_secs();
     use crate::fo4_port::Cue;
-    let worn_f4pa = f4pa.as_deref().is_some_and(|p| p.t45_worn()) && crate::t45_wear::ready();
-    let paired_landing = worn_f4pa && cues.as_deref().is_some_and(|s| s.has(Cue::Land) && s.has(Cue::HardLand));
-    let paired_steps = worn_f4pa && cues.as_deref().is_some_and(|s| s.paired_steps_ready());
+    // PlayerSeat is set by the actual worn clock, for both the admitted /2
+    // source and legacy pairs. Entry and exit do not own ordinary player feet.
+    let paired = seat.as_deref().is_some_and(|s| s.power_frame_worn)
+        && cues.is_some() && fo4_audio.is_some();
+    if body.is_none() && !paired { return; }
+    let claims = |cue| paired && cues.as_deref().is_some_and(|bank| bank.claims(cue));
     let mut fallback = Vec::new();
+    let mut landing_fallback = false;
     if let Some(events) = fo4_audio.as_deref() {
-        for cue in paired_cursor.read(events) {
-            if worn_f4pa && !paired_steps {
+        for &cue in paired_cursor.read(events) {
+            if paired && !claims(cue) {
                 fallback.extend(cue.foot());
+                landing_fallback |= matches!(cue, Cue::Land | Cue::HardLand);
             }
         }
     }
-    let fo4_jump = if worn_f4pa && cues.as_deref().is_some_and(|s| s.has(Cue::Jump)) {
-        fo4_audio.as_deref_mut()
-    } else { None };
-    jumps_and_landings(s, &mut out, &mut phys, &d, location.world, &player, paired_landing, fo4_jump);
-    let Some((a, first, worn)) = body.heard() else { return };
+    let clock_jump = claims(Cue::Jump) && player_use.as_deref().is_some_and(|u| u.has_worn_jump_marker());
+    let fo4_jump = if !clock_jump && claims(Cue::Jump) { fo4_audio.as_deref_mut() } else { None };
+    // The paired clock classifies touchdown. A low step with no marker is
+    // deliberately silent. Fresh /2 takeoff follows the actual JumpUp marker;
+    // pre-marker packages retain the rising-edge route without double firing.
+    jumps_and_landings(s, &mut out, &mut phys, &d, location.world, &player, paired, clock_jump, fo4_jump);
+    let view = body.as_deref().and_then(|b| b.heard());
+    let swimming = phys.as_deref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming);
+    let exclude: Vec<Key> = phys.as_deref().and_then(|p| p.player.as_ref()).map(|c| c.key()).into_iter().collect();
+    if landing_fallback && !swimming {
+        if let Some(p) = phys.as_deref_mut() {
+            if jump_sound(s, &mut out, None, p, &d, location.world, player.feet, exclude.clone(), true, None).is_some() {
+                s.counts.landings += 1;
+            }
+        }
+    }
+    // An invisible local body must not lose its fallback contacts. Do not
+    // replay another armour layer on top of an ordinary ground contact.
+    let mut stepped = HashSet::new();
+    for (side, gait) in fallback {
+        if stepped.insert(side) {
+            let who = Who::Player(view.as_ref().is_some_and(|(_, first, _)| *first));
+            play_foot(s, &mut out, None, &mut phys, &d, location.world, who, side, gait,
+                      None, player.feet, exclude.clone(), None, swimming, FormId::PLAYER_REF);
+        }
+    }
+    let Some((a, first, worn)) = view else { return };
     let foley = match s.worn.get(worn) {
         Some(f) => f.clone(),
         None => {
@@ -498,9 +565,12 @@ fn player_keys(
         }
     };
     let who = Who::Player(first);
+    let source_worn = seat.as_deref().is_some_and(|s| s.power_frame_worn)
+        && player_use.as_deref().is_some_and(|u| u.source_courier_active());
     seen.clear();
     let mut heard: Vec<(&Clip, KeySound)> = Vec::new();
-    for l in a.layers.iter().filter(|l| player_layer_heard(l)) {
+    for l in a.layers.iter().filter(|l| player_layer_heard(l)
+        && !(source_worn && l.tag == crate::player_body::TAG_RELOAD)) {
         let playing = (who, Arc::as_ptr(&l.clip) as usize, l.tag);
         for k in keys_of(&s.last, &mut seen, playing, &l.clip, l.sample_time(a.phase), l.mode == Mode::Once).into_iter().filter_map(parse) {
             heard.push((&l.clip, k));
@@ -508,19 +578,10 @@ fn player_keys(
     }
     s.last.retain(|(w, _, _), _| !matches!(w, Who::Player(_)));
     s.last.extend(seen.drain(..));
-    let swimming = phys.as_deref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming);
-    let exclude: Vec<Key> = phys.as_deref().and_then(|p| p.player.as_ref()).map(|c| c.key()).into_iter().collect();
-    let mut stepped = HashSet::new();
-    for (side, gait) in fallback {
-        if stepped.insert(side) {
-            play_foot(s, &mut out, None, &mut phys, &d, location.world, who, side, gait,
-                      None, player.feet, exclude.clone(), foley.1, swimming, FormId::PLAYER_REF);
-        }
-    }
     for (clip, key) in heard {
         // One footfall a side a frame, whatever the clips.
         if let KeySound::Foot(side) = key {
-            if paired_steps || !stepped.insert(side) {
+            if paired || !stepped.insert(side) {
                 continue;
             }
         }
@@ -859,7 +920,7 @@ fn creature_hits(
 
 /// The player leaving the ground going up (a jump) or coming down after a while in the
 /// air (a landing): the ground's `FST…Jump` / `FST…Land` sound, at the listener.
-fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, phys: &mut Option<ResMut<PhysState>>, d: &PlayWorld, world: u32, player: &Player, paired_landing: bool, fo4_jump: Option<&mut Messages<crate::fo4_port::Cue>>) {
+fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, phys: &mut Option<ResMut<PhysState>>, d: &PlayWorld, world: u32, player: &Player, paired_landing: bool, clock_jump: bool, fo4_jump: Option<&mut Messages<crate::fo4_port::Cue>>) {
     let Some(p) = phys.as_deref_mut() else { return };
     let Some((grounded, vz, air, swimming, key)) = p.player.as_ref().map(|c| (c.grounded, c.vertical_speed, c.air_time, c.swimming, c.key())) else { return };
     let was = s.air.replace((grounded, air));
@@ -871,7 +932,7 @@ fn jumps_and_landings(s: &mut AnimSounds, out: &mut MessageWriter<PlaySound>, ph
     } else {
         return;
     };
-    if swimming || (landing && paired_landing) {
+    if swimming || (landing && paired_landing) || (!landing && clock_jump) {
         return;
     }
     if !landing {
@@ -1064,7 +1125,7 @@ impl Plugin for AnimSoundsPlugin {
         app.init_resource::<AnimSounds>()
             .add_systems(
                 Update,
-                (player_keys.after(BodySet), actor_keys.after(crate::locomotion::drive), run_script_lines.after(BodySet).after(crate::locomotion::drive), actor_jumps, door_sounds.after(nvf_play::doors::DoorSystems), creature_hits, tell_game).chain().before(nvf_play::sfx::SfxSet),
+                (player_keys.after(BodySet).before(crate::fo4_port::play), actor_keys.after(crate::locomotion::drive), run_script_lines.after(BodySet).after(crate::locomotion::drive), actor_jumps, door_sounds.after(nvf_play::doors::DoorSystems), creature_hits, tell_game).chain().before(nvf_play::sfx::SfxSet),
             )
             .add_systems(
                 Update,
@@ -1254,6 +1315,15 @@ mod tests {
         let bp = world.get::<BlendPlayer>(actor).unwrap();
         let lo = world.get::<Locomotion>(actor).unwrap();
         assert_eq!(actor_sound_sources(bp, Some(lo)).filter(|(c, _)| Arc::ptr_eq(c, &real_idle)).count(), usize::from(!moving));
+    }
+
+    #[test]
+    fn reload_key_zero_and_multikey_boundary_do_not_repeat() {
+        let clip = clip(&[(0., "Sound: Start"), (0.2, "Sound: Middle"), (0.2, "Sound: Second"), (0.7, "Sound: End")]);
+        let first = reload_edids(&clip, None, 0.2).collect::<Vec<_>>();
+        assert_eq!(first, [(0, "Start"), (1, "Middle"), (2, "Second")]);
+        assert!(reload_edids(&clip, Some(0.2), 0.2).next().is_none());
+        assert_eq!(reload_edids(&clip, Some(0.2), 0.7).collect::<Vec<_>>(), [(3, "End")]);
     }
 
     #[test]

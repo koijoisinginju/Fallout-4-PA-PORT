@@ -1310,7 +1310,7 @@ impl ModelCtx<'_> {
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
         };
-        let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], true, None)) {
+        let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], true, None, None)) {
             Ok(model) => Some(Arc::new(model)),
             Err(error) => { crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {error}")); None }
         };
@@ -1320,6 +1320,26 @@ impl ModelCtx<'_> {
 
     /// Like [`Self::model`], also keeping a CPU copy of every shape's mesh (for code that
     /// derives new meshes from it later). Cached apart from the copy without CPU meshes.
+
+    /// Parked fitted armor only. Engine supplies exact mounted bytes and the
+    /// immutable definition's texture-role closure, not an arbitrary model read.
+    pub fn fitted_armor_model(&mut self,path:&str,sha:&str,bytes:&[u8],roles:&[String])->Option<Arc<PreparedModel>> {
+        let path=fnv_vfs::normalize(path);
+        let key=format!("{path}|f4paport-fitted|{sha}");
+        if let Some(model)=self.cache.map.get(&key) {return model.clone();}
+        let mut stores=Stores {
+            textures:StoreTextures {textures:&mut self.textures,data:&self.data,images:&mut self.images,formats:self.formats.as_deref()},
+            meshes:&mut self.meshes,materials:&mut self.materials,bindposes:&mut self.bindposes,morphs:&mut self.cache.morphs,
+        };
+        let fitted=FittedSource {bytes,roles};
+        let model=match crate::guard::guarded(||prepare_unguarded(&mut stores,&path,false,false,&[],false,None,Some(fitted))) {
+            Ok(value)=>Some(Arc::new(value)),
+            Err(e)=>{crate::guard::failed(&mut self.cache.failures,"fitted armor",format!("{key}: {e}"));None}
+        };
+        self.cache.map.insert(key,model.clone());
+        model
+    }
+
     pub fn model_with_cpu(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load(path, true)
     }
@@ -1572,7 +1592,7 @@ impl ModelCtx<'_> {
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
         };
-        let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], false, Some(clip)))
+        let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], false, Some(clip),None))
             .map(Arc::new).map_err(|e| warn!("anim object: {path}: {e}")).ok();
         self.cache.map.insert(key, model.clone());
         model
@@ -1594,14 +1614,20 @@ impl ModelCtx<'_> {
 /// thread ([`Stores`]) or on a worker thread ([`Deferred`]).
 /// A panic while preparing is that model's failure, not the game's (guard.rs).
 fn prepare_into(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
-    crate::guard::guarded(|| prepare_unguarded(sink, path, keep_cpu, first_person, swaps, false, None))
+    crate::guard::guarded(|| prepare_unguarded(sink, path, keep_cpu, first_person, swaps, false, None,None))
 }
 
-fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], attachments: bool, external: Option<&Clip>) -> Result<PreparedModel, String> {
+#[derive(Clone,Copy)]
+struct FittedSource<'a> {bytes:&'a [u8],roles:&'a [String]}
+fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], attachments: bool, external: Option<&Clip>, fitted:Option<FittedSource<'_>>) -> Result<PreparedModel, String> {
     let game = sink.data().clone();
     // Where this file's time goes, for the exit's summary (#3149).
     let mut timed = crate::load_times::Timed::start(&crate::load_times::DRAWN);
-    let bytes = game.read(path).ok_or("not in any archive")?;
+    let owned;
+    let bytes=if let Some(spec)=fitted {spec.bytes} else {
+        owned=game.read(path).ok_or("not in any archive")?;
+        owned.as_slice()
+    };
     timed.read();
     let schema = game.schema.clone();
     let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
@@ -1775,7 +1801,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     out.jointed = jointed;
     out.loose = !jointed && dynamic_bodies(&file, &dec) >= 2;
     let animated = idle.is_some() || door.is_some() || !groups.is_empty() || effect.is_some() || jointed || out.loose;
-    let mut rig = animated
+    let mut rig = (animated || fitted.is_some())
         .then(|| {
         let root = root?;
         let mut index: HashMap<usize, usize> = HashMap::from([(root, 0)]);
@@ -1874,13 +1900,29 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         let Ok(shape) = &dec.blocks[o.block] else { continue };
         let Some(data) = shape.block_ref("data").and_then(|r| dec.get(r)) else { continue };
         let mut props = shape_props(&file, &dec, o, &by_block);
+        let mut tesla_effect = false;
+        if let Some(spec)=fitted {
+            let effect_name=matches!(o.name.as_deref(),
+                Some("Telsa_Left_ArmFX:0"|"Telsa_Right_ArmFX:0"|"Tesla_TorsoFX:0"|"ScreenGlowEffect:0"|"ScreenGlowEffect:1"));
+            tesla_effect = matches!((path,o.name.as_deref()),
+                ("meshes/f4paport/parts/t60_tesla/arm_left.nif",Some("Telsa_Left_ArmFX:0")) |
+                ("meshes/f4paport/parts/t60_tesla/arm_right.nif",Some("Telsa_Right_ArmFX:0")) |
+                ("meshes/f4paport/parts/t60_tesla/torso.nif",Some("Tesla_TorsoFX:0")));
+            if (effect_name && !tesla_effect) || (tesla_effect && props.textures.iter().any(|p|!p.is_empty()))
+                || (!tesla_effect && (props.textures.len()<2 || props.textures[..2].iter().any(|p|p.is_empty())))
+                || props.textures.iter().filter(|p|!p.is_empty()).any(|p|{
+                    let role=p.replace('\\',"/").to_ascii_lowercase();
+                    !spec.roles.contains(&role)
+                })
+            {return Err(format!("fitted armor has an unsupported effect or role in {path}"));}
+        }
         let shape_name = o.name.clone().unwrap_or_default();
         // Object LOD (the landscape's LOD chunks and blocks, nvforever lod.rs) takes no
         // authored set (#2981): its atlases are not the textures a pack's sets name.
         props.no_authored = is_lod_model(path);
         props.animated_emissive = emissive_shapes.contains(&shape_name);
         props.animated_alpha = alpha_shapes.contains(&shape_name);
-        if props.is_helper(shaded) {
+        if !tesla_effect && props.is_helper(shaded) {
             if props.is_bare() {
                 editor_shapes.push(shape_name);
             }
@@ -1915,7 +1957,12 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             })
         });
         // The normal map's tangents: those the file stores (crate::tangents).
+        let color=tesla_effect.then(|| mesh.attribute(Mesh::ATTRIBUTE_COLOR).cloned()).flatten();
         let (material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored));
+        if tesla_effect {
+            mesh.asset_usage=RenderAssetUsages::all();
+            if let Some(color)=color { mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR,color); }
+        }
         if !rejected.accept_mesh(o.block, &mesh) {
             continue;
         }
@@ -2025,6 +2072,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     if !swaps.is_empty() {
         info!("{path}: texture swap: {} entr(ies), {} shape(s) retextured: {}", swaps.len(), swapped.len(), swapped.join(", "));
     }
+    if fitted.is_some() && rig.as_ref().is_none_or(|(rig,_)| {
+        let expected=objects.iter().filter(|o|!o.is_node).count();
+        expected==0 || rig.shapes.len()!=expected || rig.shapes.iter().any(|s|s.skin.is_none())
+    }) {return Err(format!("fitted armor contains an unprepared or non-skinned shape: {path}"));}
     if attachments { out.objects = attachment::objects(&objects, &dec, &shape_objects, rig.as_ref().map(|(_, index)| index)); }
     rejected.report(path);
     out.rig = rig.map(|(r, _)| r);

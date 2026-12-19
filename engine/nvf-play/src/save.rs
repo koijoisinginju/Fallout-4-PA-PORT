@@ -94,6 +94,84 @@ use std::sync::{
 mod death_recovery;
 
 pub const BODY_FORMAT: &str = "nvf.save.body/1";
+
+const INVENTORY_BODY: &str = "nvf.save.body/2-f4paport-inventory";
+const INVENTORY_LIMIT: usize = 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryBody {
+    format: String,
+    game: fnv_game::game::GameSnapshot,
+    engine: EngineSnapshot,
+    // Embedded UTF-8 section is deliberately not decoded through Value: the
+    // dedicated PA validator sees duplicate fields, nulls and actual raw bytes.
+    f4paport_inventory: String,
+}
+
+#[derive(Resource)]
+pub struct FrameInventoryValidator(
+    pub std::sync::Arc<dyn Fn(&fnv_sim::World<'_>, &str) -> Result<(), String> + Send + Sync>,
+);
+
+#[derive(Resource)]
+pub struct PendingFrameInventory(pub Option<(PathBuf,String)>);
+
+pub(crate) fn inventory_trace(event: &str, path: &std::path::Path, sha: &str) {
+    if std::env::var_os("NVF_F4PAPORT_INVENTORY_TRACE").is_some_and(|s| s == "1") {
+        eprintln!("F4PAPORT_INVENTORY {}",serde_json::json!({
+            "event":event,"ledger_sha256":sha,"path":path.to_string_lossy(),
+        }));
+    }
+}
+
+/// Decoding does not authorize anything. Script restore validates against the actual
+/// staged Game/World and publishes the ledger together with that World or neither.
+pub fn read_for_load_with_inventory(
+    path: &std::path::Path, current: &[PluginEntry], allow: bool,
+) -> Result<(SaveHeader, SaveBody, Option<OrderChange>, Option<String>), String> {
+    if !allow {
+        let (h,b,o)=read_for_load(path,current)?;
+        return Ok((h,b,o,None));
+    }
+    let f=fnv_save::read(path).map_err(|e|e.to_string())?;
+    #[derive(Deserialize)]
+    struct Version {format:String}
+    let v:Version=serde_json::from_slice(&f.body).map_err(|e|e.to_string())?;
+    if v.format!=INVENTORY_BODY {
+        let (h,b,o)=read_for_load(path,current)?;
+        return Ok((h,b,o,None));
+    }
+    checked_armor_body(f,current)
+}
+
+/// Strict successor consumes the same bounded in-memory bytes hashed under the
+/// profile save pin. Never re-open the path or fall back to a different body.
+pub fn read_for_handoff_armor_bytes(
+    path:&std::path::Path, bytes:&[u8], current:&[PluginEntry],
+) -> Result<(SaveHeader,SaveBody,Option<OrderChange>,Option<String>),String> {
+    let f=fnv_save::decode(path,bytes,true).map_err(|e|e.to_string())?;
+    checked_armor_body(f,current)
+}
+
+fn checked_armor_body(f:fnv_save::SaveFile, current:&[PluginEntry])
+    -> Result<(SaveHeader,SaveBody,Option<OrderChange>,Option<String>),String>
+{
+    if f.header.plugins.as_slice()!=current || !f.header.coop.is_empty() {
+        return Err("F4PAPORT inventory requires the exact solo saved content order; no lossy remap".into());
+    }
+    let wire:InventoryBody=serde_json::from_slice(&f.body).map_err(|e|e.to_string())?;
+    if wire.format != INVENTORY_BODY {
+        return Err("expected an exact F4PAPORT inventory save".into());
+    }
+    if wire.f4paport_inventory.is_empty() || wire.f4paport_inventory.len()>INVENTORY_LIMIT {
+        return Err("F4PAPORT ownership section missing or exceeds bounds".into());
+    }
+    let body=SaveBody {format:BODY_FORMAT.into(),game:wire.game,engine:wire.engine};
+    body.check()?;
+    Ok((f.header,body,None,Some(wire.f4paport_inventory)))
+}
+
 pub const ENGINE_FORMAT: &str = "nvf.engine.state/1";
 
 /// The thumbnail's size (design §5 q8).
@@ -149,6 +227,37 @@ impl SaveConfig {
         }
         let dir = self.dir.as_ref().ok_or("no NVForever home folder (set NVFOREVER_HOME)")?;
         fnv_save::path_of(dir, name).map_err(|e| e.to_string())
+    }
+}
+
+/// One approved ordinary manual save for the private RightArm fixture writer.
+/// Installed only by that QA Play host. Reader mode rejects all save requests
+/// before dispatching a SaveGame event or opening an output.
+#[doc(hidden)]
+#[derive(Resource)]
+pub struct RightArmQaSave {
+    writer: Option<PathBuf>,
+    armed: bool,
+}
+
+impl RightArmQaSave {
+    pub fn new(writer: Option<PathBuf>) -> Self { Self { writer, armed: false } }
+
+    pub fn arm_writer(&mut self) { self.armed = self.writer.is_some(); }
+
+    fn permit(&mut self, r: &SaveRequest, path: &std::path::Path) -> Result<(), String> {
+        if !self.armed || r.kind != SaveKind::Manual || r.name != "Save 1"
+            || self.writer.as_deref() != Some(path)
+        {
+            return Err("RightArm World QA does not permit this save".into());
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("RightArm World QA may not overwrite any save".into()),
+        }
+        self.writer = None;
+        self.armed = false;
+        Ok(())
     }
 }
 
@@ -269,6 +378,7 @@ pub struct LoadRefused(pub String);
 /// The save to apply as the game starts (nvforever `--load`).
 #[derive(Resource)]
 pub struct PendingLoad {
+    pub inventory: Option<String>,
     pub path: PathBuf,
     pub body: SaveBody,
     /// The save was made with another load order ([`read_for_load`]).
@@ -343,14 +453,20 @@ pub struct SaveDone {
 /// travel autosaves do not stall the main thread with JSON serialization [design].
 enum UnwrittenBody {
     Pending(Box<SaveBody>),
+    Inventory(Box<InventoryBody>),
     #[cfg(test)]
     Bytes(Vec<u8>),
 }
 
 impl UnwrittenBody {
+    fn inventory_sha(&self)->Option<String> {
+        match self {Self::Inventory(body)=>Some(fnv_util::sha256::hex(body.f4paport_inventory.as_bytes())),_=>None}
+    }
+
     fn into_bytes(self) -> Result<Vec<u8>, String> {
         match self {
             Self::Pending(body) => serde_json::to_vec(&body).map_err(|e| e.to_string()),
+            Self::Inventory(body) => serde_json::to_vec(&body).map_err(|e| e.to_string()),
             #[cfg(test)]
             Self::Bytes(bytes) => Ok(bytes),
         }
@@ -360,6 +476,7 @@ impl UnwrittenBody {
     fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::Pending(body) => serde_json::to_vec(body).unwrap(),
+            Self::Inventory(body) => serde_json::to_vec(body).unwrap(),
             Self::Bytes(bytes) => bytes.clone(),
         }
     }
@@ -494,7 +611,8 @@ impl Plugin for SavePlugin {
                 .add_systems(RenderGraph, finish_save_shot.in_set(RenderGraphSystems::Finish));
         }
         if let Some(p) = app.world_mut().remove_resource::<PendingLoad>() {
-            let PendingLoad { path, body, order } = p;
+            let PendingLoad { path, body, order, inventory } = p;
+            if let Some(raw)=inventory { app.insert_resource(PendingFrameInventory(Some((path.clone(),raw)))); }
             app.insert_resource(PendingEngine(body.engine, path.clone(), order));
             app.insert_resource(crate::script::PendingGame(Box::new(body.game), path));
         }
@@ -707,7 +825,30 @@ pub fn plugin_list(d: &crate::PlayData) -> Vec<PluginEntry> {
     d.lo.plugins.iter().map(|p| PluginEntry { name: p.name.clone(), size: p.file_size }).collect()
 }
 
+fn spawned_frame_needs_park(sim:&fnv_sim::World<'_>, refs:[Option<fnv_sim::FormId>;3]) -> bool {
+    refs.into_iter().flatten().any(|id|id.is_dynamic() && sim.peek(id).is_some_and(|s|
+        s.f4pa_spawned && !s.deleted() && sim.forms.sig(s.base)==Some(*b"FURN")))
+}
+
+/// Applies to Manual, Quick, Auto and System; run before dispatching SaveGame.
+fn require_spawned_frame_parked(world:&World) -> Result<(),String> {
+    use fnv_sim::FormId;
+    let sim=&world.resource::<SimState>().world;
+    let seat=world.get_resource::<crate::furniture::PlayerSeat>();
+    let script=world.get_resource::<ScriptState>().and_then(|s|s.rt.as_ref())
+        .and_then(|rt|rt.game.furniture_use(FormId::PLAYER_REF)).map(|u|u.reference);
+    let refs=[seat.and_then(|s|s.frame_input.owner()).map(FormId),seat.and_then(|s|s.on).map(FormId),script];
+    if spawned_frame_needs_park(sim,refs) {
+        return Err("Exit the spawned power armor and wait for it to park before saving.".into());
+    }
+    if sim.frame_inventory().is_none() && sim.frame_inventory_spawns().next().is_some() {
+        return Err("Cannot save a typed spawned frame without its checked ownership.".into());
+    }
+    Ok(())
+}
+
 fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
+    require_spawned_frame_parked(world)?;
     let t0 = std::time::Instant::now();
     let cfg = world.resource::<SaveConfig>().clone();
     let name = match r.kind {
@@ -717,6 +858,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         SaveKind::Manual => r.name.as_str(),
     };
     let path = cfg.path_of(name)?;
+    if let Some(mut guard) = world.get_resource_mut::<RightArmQaSave>() { guard.permit(r, &path)?; }
     let (mut game, story) = world.resource_scope(|world, mut sim: Mut<SimState>| {
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut().ok_or("the scripts are not running")?;
@@ -729,6 +871,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
             rt.game.checked_snapshot().map(|g| (g, rt.game.coop_story_to_undo()))
         })
     })?;
+    require_spawned_frame_parked(world)?;
     // Test aid: this save reads as one from a later version (smoke `save-refused-load`).
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
@@ -757,12 +900,27 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         None => (game, engine),
     };
     let refs = game.sim.refs.len();
-    let body = SaveBody { format: BODY_FORMAT.into(), game, engine };
+    let raw={
+        let sim=world.resource::<SimState>();
+        if let Some(raw)=sim.world.frame_inventory() {
+            if world.get_resource::<SoloBase>().and_then(|b| b.0.as_ref()).is_some() || !header.coop.is_empty() {
+                return Err("F4PAPORT inventory cannot be written in a non-solo save".into());
+            }
+            let verify=world.get_resource::<FrameInventoryValidator>().ok_or("Missing verified armor save owner")?;
+            (verify.0)(&sim.world,raw)?;
+            Some(raw.to_owned())
+        } else {None}
+    };
+    let body=if let Some(f4paport_inventory)=raw {
+        UnwrittenBody::Inventory(Box::new(InventoryBody {format:INVENTORY_BODY.into(),game,engine,f4paport_inventory}))
+    } else {
+        UnwrittenBody::Pending(Box::new(SaveBody {format:BODY_FORMAT.into(),game,engine}))
+    };
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
         header,
-        body: UnwrittenBody::Pending(Box::new(body)),
+        body,
         kind: r.kind,
         refs,
         t0,
@@ -1108,11 +1266,15 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
         }
         let png = shot.and_then(|s| thumbnail_rgb(s.w, s.h, &s.px, s.bgra)).and_then(|rgb| encode_png(&rgb, THUMB_W, THUMB_H)).unwrap_or_default();
         for u in batch {
+            let inv_sha=u.body.inventory_sha();
             let result = u.body.into_bytes().and_then(|bytes| {
                 fnv_save::write(&u.path, &u.header, &png, &bytes, u.kind != SaveKind::Manual)
                     .map(|()| (bytes.len(), png.len()))
                     .map_err(|e| e.to_string())
             });
+            if result.is_ok() {
+                if let Some(ref sha)=inv_sha { inventory_trace("save_commit",&u.path,sha); }
+            }
             let _ = tx.send(Written { path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
         }
     }));
@@ -1436,8 +1598,35 @@ pub fn missing_content_text(missing: &[String]) -> String {
 /// loaded is dropped and reported. A save carrying runtime lambda definitions is refused
 /// when the remap would move its lambda index (callable-identity.md). Called before the log
 /// is set up: its lines go straight to the output, as nvforever's first `load:` line.
+// Keep a disabled build from silently dropping a future PA ownership section,
+/// even if a malformed input reuses the legacy SaveBody format tag.
+fn refuse_unhandled_frame_inventory(raw: &[u8]) -> Result<(), String> {
+    use serde::{Deserialize, Deserializer};
+    fn present<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(d)?;
+        Ok(true)
+    }
+    #[derive(Deserialize)]
+    struct BodyProbe {
+        #[serde(default, deserialize_with = "present")]
+        f4paport_inventory: bool,
+        engine: Option<EngineProbe>,
+    }
+    #[derive(Deserialize)]
+    struct EngineProbe {
+        #[serde(default, deserialize_with = "present")]
+        frame_slots: bool,
+    }
+    let found: BodyProbe = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    if found.f4paport_inventory || found.engine.is_some_and(|e| e.frame_slots) {
+        return Err("This build cannot restore F4PAPORT frame ownership; the save was not loaded".into());
+    }
+    Ok(())
+}
+
 pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<(SaveHeader, SaveBody, Option<OrderChange>), String> {
     let f = fnv_save::read(path).map_err(|e| e.to_string())?;
+    refuse_unhandled_frame_inventory(&f.body)?;
     let remap = fnv_save::PluginRemap::new(&f.header.plugins, current);
     let body_of = |v: serde_json::Value| -> Result<SaveBody, String> {
         let body: SaveBody = serde_json::from_value(v).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1547,6 +1736,23 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_right_arm_save_fence_is_closed_except_one_manual_writer_request() {
+        let output = PathBuf::from("rightarm-qa-must-not-exist-test").join("Save 1.nvfsave");
+        let manual = SaveRequest { name: "Save 1".into(), kind: SaveKind::Manual };
+        let mut reader = RightArmQaSave::new(None);
+        reader.arm_writer();
+        assert!(reader.permit(&manual, &output).is_err());
+        let mut writer = RightArmQaSave::new(Some(output.clone()));
+        assert!(writer.permit(&manual, &output).is_err());
+        writer.arm_writer();
+        let auto = SaveRequest { name: "Save 1".into(), kind: SaveKind::Auto };
+        assert!(writer.permit(&auto, &output).is_err());
+        assert!(writer.permit(&manual, std::path::Path::new("different.nvfsave")).is_err());
+        assert!(writer.permit(&manual, &output).is_ok());
+        assert!(writer.permit(&manual, &output).is_err());
+    }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).
     #[test]
@@ -2010,5 +2216,40 @@ mod tests {
         assert!(unpad_rgba_rows(&mapped[..100], 2, 2, stride).is_none());
         assert!(unpad_rgba_rows(&mapped, 0, 2, stride).is_none());
         assert!(unpad_rgba_rows(&mapped, 2, 0, stride).is_none());
+    }
+}
+
+#[cfg(test)]
+mod frame_inventory_wire_tests {
+    use super::*;
+    #[test]
+    fn only_exact_active_spawn_blocks_every_save_lane_until_parked() {
+        use fnv_sim::{FormId,FormStore,RefTable,World as SimWorld,world::SimConfig};
+        let mut forms=FormStore::default();
+        let base=FormId(0x01000801);
+        forms.sigs.insert(base,*b"FURN");
+        let placed=RefTable::default();
+        let mut sim=SimWorld::new(&forms,&placed,SimConfig::default());
+        let spawned=sim.place(base,None,[0.;3],[0.;3],1).unwrap();
+        sim.get(spawned).unwrap().f4pa_spawned=true;
+        let generic=sim.place(base,None,[0.;3],[0.;3],1).unwrap();
+        let authored=FormId(0x01000800);
+        assert!(!spawned_frame_needs_park(&sim,[None;3]));
+        assert!(!spawned_frame_needs_park(&sim,[Some(authored),Some(generic),None]));
+        for index in 0..3 {
+            let mut active=[None;3];
+            active[index]=Some(spawned);
+            assert!(spawned_frame_needs_park(&sim,active));
+        }
+        assert!(!spawned_frame_needs_park(&sim,[None;3]));
+    }
+    #[test]
+    fn disabled_reader_refuses_private_inventory_and_null_or_duplicate_reserved_fields() {
+        assert!(refuse_unhandled_frame_inventory(br#"{"format":"nvf.save.body/1","engine":{}}"#).is_ok());
+        for b in [
+            br#"{"format":"nvf.save.body/1","engine":{},"f4paport_inventory":null}"#.as_slice(),
+            br#"{"format":"nvf.save.body/1","engine":{"frame_slots":null}}"#.as_slice(),
+            br#"{"format":"nvf.save.body/1","engine":{},"f4paport_inventory":null,"f4paport_inventory":null}"#.as_slice(),
+        ] { assert!(refuse_unhandled_frame_inventory(b).is_err()); }
     }
 }

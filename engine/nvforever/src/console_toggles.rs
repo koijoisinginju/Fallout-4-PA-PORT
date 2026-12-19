@@ -188,7 +188,7 @@ fn hide_trees(h: Res<Hidden>, mut saved: Local<HashMap<Entity, Visibility>>, q: 
     keep_hidden(h.trees, &mut saved, q);
 }
 
-fn hide_f4pa_frame(
+pub(crate) fn hide_f4pa_frame(
     mut commands: Commands,
     h: Res<Hidden>,
     mut saved: Local<HashMap<Entity, Option<RenderLayers>>>,

@@ -1240,6 +1240,10 @@ pub(crate) fn mouse_look(
         player.pitch = pitch;
         return;
     }
+    if control.frame_pov_button_down() {
+        // Held motion in first person is look, not an implicit switch or a tap.
+        control.orbit.moved = true;
+    }
     (player.heading, player.pitch) = look_with(player.heading, player.pitch, delta, s, inv);
     if seat.hold.is_some() {
         // Held by furniture: what was asked for, for a holder with a frame of its own.
@@ -1564,6 +1568,34 @@ fn sync_sneak_heights(p: &mut PhysState, intent: &mut MoveIntent, control: Optio
     }
 }
 
+// walked_off_z is set by the controller only for passive departures, never
+// for a jump. Require complete finite evidence; the capsule, not a timer or
+// video-derived speed threshold, defines how much descent is still a step.
+fn passive_step(
+    walked_off: Option<f32>, apex: Option<f32>, air: f32, feet_z: f32,
+    step_height: f32, speed: f32, profiled: bool,
+) -> bool {
+    let (Some(edge), Some(top)) = (walked_off, apex) else { return false };
+    !profiled && edge.is_finite() && top.is_finite() && feet_z.is_finite()
+        && air.is_finite() && air > 0.0 && step_height.is_finite() && step_height >= 0.0
+        && top.max(edge) - feet_z <= step_height
+        && (0.0..crate::inertia::LANDING_HARD_SPEED).contains(&speed)
+}
+
+#[cfg(test)]
+#[test]
+fn passive_steps_require_the_walk_off_and_cannot_hide_an_impact() {
+    let check = |edge, top, air, z, speed, profiled| passive_step(edge, top, air, z, 24., speed, profiled);
+    assert!(check(Some(30.), Some(30.), 0.05, 6., 170., false));
+    assert!(!check(Some(30.), Some(30.), 0.05, 5.99, 170., false));
+    assert!(!check(None, Some(30.), 0.05, 14., 110., false)); // jump
+    assert!(!check(Some(30.), Some(30.), 0.05, 14., 110., true));
+    assert!(!check(Some(30.), Some(30.), 0.05, 14., 900., false));
+    assert!(!check(Some(30.), Some(30.), 0.0, 14., 110., false));
+    assert!(!check(Some(30.), Some(f32::NAN), 0.05, 14., 110., false));
+    assert!(!check(Some(30.), Some(30.), 0.05, 14., f32::NAN, false));
+}
+
 /// Fixed steps of the character for the frame's time; the camera's feet between the last
 /// two.
 #[allow(clippy::too_many_arguments)]
@@ -1584,6 +1616,7 @@ fn step(
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
     (tweaks, mut control): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<PlayerControl>>),
 ) {
+    seat.power_frame_contact = Default::default();
     if *state.get() != PlayState::Playing {
         // No time reaches the stepper while not playing, so nothing steps; its remainder is
         // kept, and with it the share of a step everything is drawn at (`draw_alpha`), so
@@ -1690,8 +1723,24 @@ fn step(
     let p = &mut *phys;
     let dt = p.world.params.dt;
     let n = p.stepper.advance(&p.world.params, time.delta_secs());
+    let worn = seat.power_frame_worn && !seat.moved_away;
+    if worn {
+        seat.power_frame_contact.jump_requested = intent.jump;
+        seat.power_frame_contact.sneak_requested = intent.sneak;
+    }
     sync_sneak_heights(p, &mut intent, control.as_deref_mut());
     let c = p.player.as_mut().expect("placed");
+    let mut travel_intent = *intent;
+    if let Some(push) = seat.power_frame_forward.filter(|_| worn && !c.swimming) {
+        travel_intent.forward = push;
+        travel_intent.right = 0.0;
+    }
+    // Even a render frame with no fixed steps must retain the passive-air decision.
+    if worn && !c.grounded && !c.swimming {
+        let incidental = passive_step(c.walked_off_z, c.air_top_z, c.air_time, c.feet[2],
+            c.params.step_height, -c.vertical_speed, false);
+        seat.power_frame_contact.record(incidental, None, c.air_time, c.air_top_z.unwrap_or(c.feet[2]) - c.feet[2]);
+    }
     inertia.check_game_placed(player.placed);
     inertia.check_placed(c.feet);
     // The clip's travel owed, spread over this frame's steps (none: kept for the next).
@@ -1761,20 +1810,18 @@ fn step(
             };
             let move_speeds = effective_speeds(*speeds, toddler.as_deref().copied().unwrap_or_default());
             let power_frame_ground = c.grounded && seat.power_frame_worn && !seat.moved_away;
-            let lock_crouch = power_frame_ground && seat.power_frame_crouch
-                .is_some_and(|(sneaking, in_transition)| in_transition || sneaking != intent.sneak);
             let normal_speeds = if power_frame_ground && !intent.walk && !intent.sneak {
                 // Match the paired Fallout 4 run's retargeted stride, before applying the
                 // existing gear, perks, and direction modifiers. Sprint keeps its own target.
                 MoveSpeeds { run: seat.power_frame_run_cap.map_or(move_speeds.run, |cap| move_speeds.run.min(cap)), ..move_speeds }
             } else { move_speeds };
-            let [x, y] = velocity(&intent, player.heading, normal_speeds);
+            let [x, y] = velocity(&travel_intent, player.heading, normal_speeds);
             let gait = if intent.walk { k } else { k * run_pace };
             let key = [x * gait, y * gait];
             // Sprint eases from the ordinary gait to the configured, unmodified sprint target.
             let sprint = sprinting.0.as_deref().zip(sprinting.1.as_deref()).map_or((0.0, 1.0), |(s, t)| (s.sprint_share, t.speed));
             let key = if sprint.0 > 0.0 {
-                let [rx, ry] = velocity(&MoveIntent { walk: false, ..*intent }, player.heading, move_speeds);
+                let [rx, ry] = velocity(&MoveIntent { walk: false, ..travel_intent }, player.heading, move_speeds);
                 let run = k * run_pace;
                 crate::sprint::sprint_velocity(key, [rx * run, ry * run], sprint.0, sprint.1)
             } else {
@@ -1782,9 +1829,13 @@ fn step(
             };
             // On the ground the velocity speeds up and slows down (`crate::inertia`); in
             // the air the controller's own rules take the keys' velocity.
-            let [x, y] = if lock_crouch || (power_frame_ground && seat.power_frame_landing_hold) {
-                // The standing crouch clip has no horizontal root motion. Still run
-                // physics so world collisions and vertical motion stay live.
+            // A standing crouch transition is visual; the validated capsule
+            // controls speed immediately. Only a real landing can hold movement.
+            let held = power_frame_ground && seat.power_frame_landing_hold;
+            if worn && !held && (key[0] != 0.0 || key[1] != 0.0) {
+                seat.power_frame_contact.input_accepted = true;
+            }
+            let [x, y] = if held {
                 inertia.reset();
                 [0.; 2]
             } else if inertia.ground() && c.grounded {
@@ -1878,14 +1929,29 @@ fn step(
         }
         let landing_holds_jump = c.grounded && seat.power_frame_worn && !seat.moved_away
             && seat.power_frame_landing_hold;
+        // move_character clears the departure and apex on contact. Preserve
+        // just this sample; never replace the physics or fall-damage events.
+        let departure = (c.walked_off_z, c.air_top_z, c.air_time, c.grounded);
         let s = p.world.move_character(c, CharacterInput {
             velocity: go, jump: intent.jump && i == 0 && !landing_holds_jump, vertical: vz, view,
         });
+        let mut stepped = false;
+        if worn && !was_swimming && !c.swimming && (!c.grounded || !departure.3) {
+            let (edge, top, air) = if c.grounded {
+                (departure.0, departure.1, departure.2)
+            } else {
+                (c.walked_off_z, c.air_top_z, c.air_time)
+            };
+            let speed = s.landed_speed.unwrap_or(-c.vertical_speed);
+            stepped = passive_step(edge, top, air, c.feet[2], c.params.step_height,
+                speed, c.since_landing.is_some());
+            seat.power_frame_contact.record(stepped, s.landed_speed, air, top.unwrap_or(c.feet[2]) - c.feet[2]);
+        }
         if inertia.ground() {
             // A landing lands into the inertia, not the game's landing speed profile; a
             // hard one takes speed out of it (Landing weight).
             c.since_landing = None;
-            if let Some(speed) = s.landed_speed.filter(|_| inertia.landing_weight()) {
+            if let Some(speed) = s.landed_speed.filter(|_| !stepped && inertia.landing_weight()) {
                 inertia.land(speed);
             }
         }

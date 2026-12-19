@@ -99,6 +99,7 @@ fn idle(
         && !c.cinematic
         && !c.auto_move
         && !c.orbit.free
+        && !c.frame_camera_manual()
         && (vanity.on.is_some() || !c.orbit.held);
     let delay = sim.and_then(|s| s.forms.setting_f32("fVanityModeAutoDelay")).unwrap_or(DEFAULT_DELAY);
     let was_first = vanity.on;
@@ -110,9 +111,11 @@ fn idle(
             info!("vanity camera: on after {delay:.0} s idle");
         }
         Some(false) => {
-            control.orbit = control.orbit.released();
-            let back = tweaks.is_some_and(|t| t.vanity_returns_first);
-            control.pov = end_view(was_first.unwrap_or(false), back);
+            if !control.frame_camera_manual() {
+                control.orbit = control.orbit.released();
+                let back = tweaks.is_some_and(|t| t.vanity_returns_first);
+                control.pov = end_view(was_first.unwrap_or(false), back);
+            }
             info!("vanity camera: off ({}), the view {:?}", if input { "input" } else { "not allowed now" }, control.pov);
         }
         None => {}

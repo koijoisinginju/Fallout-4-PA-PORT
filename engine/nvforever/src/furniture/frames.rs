@@ -1,13 +1,58 @@
 //! Explicitly owned F4PAPORT placements. A live reference is the source of
 //! truth for both activation and rendering; there is no global "last pose".
 mod policy;
+pub(crate) mod menu;
+mod slot_ledger;
+mod armor_ownership;
+pub(crate) mod legacy_save;
+mod fitted_armor;
+mod armor_protection;
+mod park_restore;
+pub(crate) use fitted_armor::{draw as draw_articulated_fitted,draw_worn as draw_worn_fitted,FittedDraw};
+
+#[derive(Resource)]
+pub(crate) struct InstalledCatalog {
+    registry: std::sync::Arc<crate::world::checked_armor_catalog::Catalog>,
+    fresh: bool,
+    legacy: Option<legacy_save::Admission>,
+}
+#[cfg(windows)]
+impl InstalledCatalog {
+    pub(crate) fn armor_handoff_offer(&self)
+        -> Result<fnv_install::fo4_port::source_contract::activation::ArmorHandoffOffer<'_>,String>
+    {
+        self.registry.armor_handoff_offer()
+    }
+}
+pub(crate) fn inventory_validator(registry:&std::sync::Arc<crate::world::checked_armor_catalog::Catalog>)
+    -> nvf_play::save::FrameInventoryValidator
+{
+    let registry=registry.clone();
+    nvf_play::save::FrameInventoryValidator(std::sync::Arc::new(move |world,raw|
+        armor_ownership::validate_world(&registry,raw,world)))
+}
+pub(crate) fn install_inventory(
+    app: &mut App,
+    registry: std::sync::Arc<crate::world::checked_armor_catalog::Catalog>,
+    fresh: bool,
+    legacy: Option<legacy_save::Admission>,
+    validator: nvf_play::save::FrameInventoryValidator,
+) {
+    app.insert_resource(validator);
+    app.insert_resource(InstalledCatalog { registry, fresh, legacy });
+    nvf_play::save::add_save_hook(app, park_restore::HOOK);
+    app.add_systems(Update, armor_ownership::initialize.run_if(resource_exists::<nvf_play::sim::SimState>));
+    app.add_systems(Update, armor_protection::publish
+        .in_set(nvf_play::player::BodySet).after(super::drive_player)
+        .run_if(resource_exists::<nvf_play::sim::SimState>));
+}
 use super::{Furnishings, PlayerUse};
 use bevy::prelude::*;
 use fnv_collide::{Iso, Shape};
 use fnv_phys::{layers, Filter};
 use fnv_sim::FormId;
 use nvf_assets::model::ModelCtx;
-use nvf_play::console::{Console, PowerFrameCommand};
+use nvf_play::console::{ArmorPartCommand, Console, PowerFrameCommand};
 use nvf_play::furniture::PlayerSeat;
 use nvf_play::phys::{LoadCtx, PhysState};
 use nvf_play::player::Player;
@@ -237,7 +282,50 @@ pub(crate) fn command(
     state: Res<PlayerUse>,
     mut script: Option<ResMut<ScriptState>>,
     mut changed: MessageWriter<RefChanged>,
+    (armor,scene,coop): (Option<Res<InstalledCatalog>>, Res<State<nvf_play::PlayState>>,
+        Option<Res<nvf_play::coop_progress::CoopProgress>>),
 ) {
+    if let Some((epoch,op))=console.armor_part_command.take() {
+        let result=(||->Result<Vec<String>,String>{
+            if !console.open || epoch!=sim.world.created_epoch() || *scene.get()!=nvf_play::PlayState::Menu
+                || seat.moved_away || !phys.ready_at(player.feet) {
+                return Err("The console world changed or is still loading.".into());
+            }
+            if coop.as_deref().is_some_and(|p|p.role!=nvf_play::coop_progress::Role::Solo) {
+                return Err("F4PAPORT console parts are available in solo worlds only.".into());
+            }
+            let armor=armor.as_deref().ok_or("No authenticated F4PAPORT /3 installed. Enable and Prepare it in the launcher.")?;
+            let registry=&armor.registry;
+            match op {
+                ArmorPartCommand::List=>{
+                    registry.live_check()?;
+                    let mut lines=vec![format!("F4PAPORT /3: {} installed parts. Use f4paadd <key>.",
+                        registry.definition_keys().count())];
+                    for key in registry.definition_keys() {
+                        let d=registry.definition(key).ok_or("Installed armor catalog changed.")?;
+                        lines.push(format!("{} | {} | {:?}",key.console_name(),d.label,d.slot));
+                    }
+                    Ok(lines)
+                }
+                ArmorPartCommand::Add(text)=>{
+                    if state.in_use() || seat.frame_input.owner().is_some()
+                        || seat.power_frame_worn || seat.power_frame_transition || seat.hold.is_some() || seat.on.is_some()
+                        || script.as_deref().and_then(|s|s.rt.as_ref())
+                           .is_none_or(|rt|rt.game.furniture_use(FormId::PLAYER_REF).is_some())
+                    {
+                        return Err("Finish using furniture or exiting power armor before adding a part.".into());
+                    }
+                    let key=crate::world::checked_armor_catalog::Key::from_console(&text)
+                        .ok_or("Expected an exact key printed by f4palist; no runtime FormID or count.")?;
+                    let name=registry.definition(&key).ok_or("That exact key is not installed. Run f4palist.")?.label.clone();
+                    let id=armor_ownership::console_add(registry,&mut sim.world,&key)?;
+                    Ok(vec![format!("Added {name} to F4PAPORT inventory (#{id:X}, condition 100%).")])
+                }
+            }
+        })();
+        match result { Ok(lines)=>for line in lines {console.say(line);}, Err(reason)=>console.say(reason) }
+        return;
+    }
     let Some((epoch, pending)) = console.power_frame_command.take() else {
         return;
     };
@@ -263,16 +351,30 @@ pub(crate) fn command(
         }
         match pending {
             PowerFrameCommand::Spawn => {
+                if armor.is_some() && (coop.as_deref().is_some_and(|p|p.role!=nvf_play::coop_progress::Role::Solo)
+                    || sim.world.frame_inventory().is_none())
+                {
+                    return Err("A /3 frame needs a compatible solo save with typed armor inventory.");
+                }
                 let (where_, at) = spot(f, &sim, *location, &player, &mut phys)
                     .ok_or("No clear, level ground ahead. Stand on dry ground and face an open area.")?;
-                let r = sim
-                    .world
-                    .place(base, Some(where_), at.pos, at.rot, 1)
-                    .map_err(|_| "Could not create the frame.")?;
-                sim.world
-                    .get(r)
-                    .map_err(|_| "Created frame could not be resolved.")?
-                    .f4pa_spawned = true;
+                let r=sim.world.preview_power_frame_spawn(base).ok_or("No free checked power frame reference.")?;
+                let owner=armor.as_deref().map(|a|armor_ownership::stage_spawn_change(&a.registry,&sim.world,r,true))
+                    .transpose().map_err(|e|{
+                        warn!("F4PAPORT: refused spawn {r:?} before publication: {e}");
+                        "Could not enroll the frame in typed inventory. No frame or parts were changed."
+                    })?;
+                // The promised ID and every ledger byte have been checked. Only
+                // the single exclusive World borrow below can publish either.
+                if sim.world.preview_power_frame_spawn(base)!=Some(r) {
+                    return Err("The checked power frame reference changed before creation.");
+                }
+                sim.world.place_as(r,base,Some(where_),at.pos,at.rot).map_err(|_|"Could not create the frame.")?;
+                sim.world.number_created_from(r.0+1);
+                let spawned=sim.world.get(r).expect("place_as just inserted this reference");
+                spawned.f4pa_spawned=true;
+                spawned.f4pa_typed_owner=owner.is_some();
+                if let Some(raw)=owner {sim.world.replace_frame_inventory(Some(raw));}
                 changed.write(RefChanged::new(r.0));
                 info!(
                     "F4PAPORT: spawned {:08X} in {:08X} at {:?}, yaw {}",
@@ -301,7 +403,24 @@ pub(crate) fn command(
                     || rt.game.furniture_used_by_other(FormId::PLAYER_REF, r);
                 let nearby = reachable(&sim, *location, id, at, player.feet, 256.) && phys.ready_at(at.pos);
                 policy::removable(console.selected, id, owned, nearby, busy, empty)?;
-                sim.world.set_deleted(r, true).map_err(|_| "Could not remove this frame.")?;
+                let typed=tagged.is_some_and(|s|s.f4pa_typed_owner);
+                let owner=if typed {
+                    let a=armor.as_deref().ok_or("Could not remove the frame without its checked /3 owner.")?;
+                    Some(armor_ownership::stage_spawn_change(&a.registry,&sim.world,r,false)
+                        .map_err(|_|"Could not remove the typed owner. Empty the armor slots first.")?)
+                } else {
+                    // policy::removable already proved an exact tagged, empty,
+                    // unused legacy spawn. Never republish a ledger for it.
+                    if let Some(raw)=sim.world.frame_inventory() {
+                        let a=armor.as_deref().ok_or("Could not verify the existing /3 owner.")?;
+                        armor_ownership::validate_world(&a.registry,raw,&sim.world)
+                            .map_err(|_|"The checked frame inventory changed; no frame was removed.")?;
+                    }
+                    None
+                };
+                sim.world.set_deleted(r,true).map_err(|_|"Could not remove this frame.")?;
+                sim.world.get(r).expect("the deleted reference remains a world tombstone").f4pa_typed_owner=false;
+                if let Some(raw)=owner {sim.world.replace_frame_inventory(Some(raw));}
                 rt.game.anims.reset(r);
                 console.selected = None;
                 changed.write(RefChanged::new(id));
@@ -324,6 +443,7 @@ pub(crate) struct Managed {
     in_use: bool,
     ready: bool,
 }
+
 
 fn visible(sim: &SimState, id: FormId, at: Anchor, cells: &Query<&RenderCell>) -> bool {
     let Some(c) = cell(sim, id) else { return false };

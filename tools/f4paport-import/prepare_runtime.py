@@ -282,6 +282,47 @@ def run_stage(command, signal):
 
 
 
+def first_material(fo4, package):
+    """Private viewmodel atlas stored in the same locally validated frame receipt."""
+    from io import BytesIO
+    from math import sqrt
+    from hashlib import sha256
+    from PIL import Image
+    from prepare_inputs import read_gnrl
+    from armor_materials import read_dx10_top
+    file = package/"inner-worn-skin.json"
+    doc = json.loads(file.read_bytes())
+    view = doc["first"]
+    sources = []
+    for reader, archive, stem in ((read_dx10_top,"Textures5","pahandhd01"), (read_gnrl,"Startup","paframe01")):
+        paths = ["textures/actors/powerarmor/"+stem+"_"+kind+".dds" for kind in "dn"]
+        raw = dict(reader(fo4/("Fallout4 - "+archive+".ba2"),paths))
+        view["native_sha256"].update({p:sha256(raw[p]).hexdigest() for p in paths})
+        sources.append([raw[p] for p in paths])
+    for j, (key, size) in enumerate((("diffuse",1024),("normal",512))):
+        atlas = Image.new("RGB",(size*2,size))
+        for slot, pair in enumerate(sources):
+            with Image.open(BytesIO(pair[j])) as image:
+                if max(image.size)>4096 or min(image.size)<128:
+                    raise ValueError("F4PAPORT: unexpected first-person texture dimensions")
+                tile = image.convert("RGB").resize((size,size), Image.Resampling.LANCZOS)
+            atlas.paste(tile,(slot*size,0))
+        if key=="normal":
+            # Both source textures are BC5 tangent-space XY; reconstruct the missing blue channel.
+            blue = bytes(round(127.5*(1+sqrt(max(0,1-((r-127.5)/127.5)**2-((g-127.5)/127.5)**2))))
+                         for r in range(256) for g in range(256))
+            raw = bytearray(atlas.tobytes())
+            raw[2::3] = bytes(blue[r*256+g] for r,g in zip(raw[0::3],raw[1::3]))
+            atlas = Image.frombytes("RGB",atlas.size,bytes(raw))
+        sink = BytesIO()
+        atlas.save(sink,format="PNG")
+        view[key] = sink.getvalue().hex()
+    encoded = json.dumps(doc,separators=(",",":"),allow_nan=False).encode("utf-8")
+    if len(encoded) > (16<<20):
+        raise ValueError("F4PAPORT: first-person data exceeds frame receipt budget")
+    file.write_bytes(encoded)
+
+
 def next_assets(fo4, fnv, tool, addon, blender, work, package, signal, *, frame_only=False,
                 stock_kf_basis=False, owned_native64=False):
     from armor_materials import stock_exterior_textures
@@ -462,6 +503,7 @@ def prepare(args):
         next_assets(fo4, fnv, tool, addon, blender, work, package, args.cancel,
                     frame_only=args.frame_only, stock_kf_basis=cache is not None,
                     owned_native64=mode == "owned-native64-qa")
+        first_material(fo4, package)
         validate_sequence_files(tool, package, frame_only=args.frame_only)
         paired = json.loads((package/"paired-poses.json").read_text(encoding="utf-8"))
         keys = set(paired["clips"])

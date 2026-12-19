@@ -335,6 +335,14 @@ pub fn installed_receipt(home:&Path,fnv:&Path)->Result<String,String>{
     })
 }
 
+pub fn installed_format_receipt(home:&Path,fnv:&Path)->Result<(String,bool),String>{
+    if !enabled(home){return Err("F4PAPORT is off.".into());}
+    let fo4=data_dir(&root(home).ok_or("Select the installed Fallout 4 folder.")?)?;
+    source_contract::activation::installed_format_receipt(home,fnv,&fo4,|b|{
+        use sha2::{Digest,Sha256}; format!("{:x}",Sha256::digest(b))
+    })
+}
+
 /// The only production admission. Direct launch and launcher share this path.
 pub fn admit_source(home:&Path,fnv:&Path)->Result<Option<(source_contract::Candidate,PathBuf,
     source_contract::activation::MountGuard)>,String>{
@@ -386,6 +394,46 @@ pub fn check_generated_source_job(job:&Path,fnv:&Path,fo4:&Path,nonce:&str,curre
     ->Result<source_contract::producer::PrivateCheck,String>{
     use sha2::{Digest,Sha256};
     source_contract::producer::make_private(job,fnv,fo4,nonce,current,sha256_file,|b|{
+        format!("{:x}",Sha256::digest(b))
+    })
+}
+
+/// Only checked local code is allowed to emit from the ordinary armor job.
+pub fn check_armor_converter_bundle(importer:&Path)->Result<(),String>{
+    for (name,want) in [
+        ("armor_assets.py","f61a0f17227c47a26b1095f4f973091f5df138751940b454e0220af65c11b37a"),
+        ("armor_convert.py","8e1bdcbec730abe1fcb0b954ae63689e4b09755342f5fe5a27083561d1fd12de"),
+        ("armor_materials.py","4adbbf62b1a1291d6f336c0d404b43e6ebc7ba4de57d575b2707f0fd55a7f84e"),
+        ("armor_neutral_fx.py","4cf1d3bfa2803bd7b4eb0fb085a0f64717d736f0074e8883060c608c28e52f1a"),
+        ("armor_park_bind.py","fa42d193405cf8bfc7cfdc585837b235d9114463154c99bb6d9b5312e947ccd3"),
+        ("armor_prepare.py","e0bb3af99e7ea69e9817a8d8596019d8f691e9a91cd001e544fe5030924b559f"),
+        ("armor_roster.py","170dc19df1098b7b9b7160cf181231c433d1d378543bd63bb33ff90148952897"),
+        ("armor_slots.py","1db15ff1343aaad63f26e0c6bd2187218be3946ebfc343b48f712c755efad3a8"),
+        ("armor_supplements.py","d46bf002997052d8d74020d0a40eaacdf8505365f872f125fb22acb28ebca571"),
+        ("armor_wire.py","7f96f9d0809fa5d6f94825e12025b804c7dc3763ff3c5484da951f445e3f723e"),
+        ("prepare_inputs.py","b30ace0075869382fa3ee80afc48ae7c32e64749c67a4680ee2dafe1eda2f170"),
+        ("verify_donors.py","551f9639fc55e74dacdf2d8a91e8a3d3bd2802d9f8a3b229b810f66cf90fd862"),
+        ("worn_catalog.py","7bec7a9e739e9166bd34423a39e3ec9cd7e6d7005a9cf89dfbb017df58b3b279"),
+        ("worn_catalog_recipe.tsv","536627c8e2f35c02263db75de1d47e52b25ff01e2a912b055ba575eaac8c2ebd"),
+        ("worn_exterior.py","34c453917bec9ccb086248f660db596c9ce31d05bc0fd87b09aee8ab4b9e67bb"),
+        ("worn_exterior_native.py","0d41166fce31629a3ad4e89abcc02781e97abea6ca1ec4f7f2b283076a70bfdf"),
+        ("worn_exterior_recipes.py","e39eb7c7dd314e2d7eacccae857ed4de12b9737e3d873c71438f9d05bb01aef3"),
+    ] {
+        let path=importer.join(name);
+        let metadata=fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink()
+            || !crate::is_within(&path,importer) || sha256_file(&path)?!=want {
+            return Err(format!("Changed or foreign ordinary armor converter: {name}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_generated_armor_job(job:&Path,fnv:&Path,fo4:&Path,nonce:&str,
+    stock:&source_contract::producer::PrivateCheck,current:impl Fn()->bool)
+    ->Result<source_contract::producer::PrivateCheck,String>{
+    use sha2::{Digest,Sha256};
+    source_contract::producer::make_private_armor(job,fnv,fo4,nonce,stock,current,sha256_file,|b|{
         format!("{:x}",Sha256::digest(b))
     })
 }

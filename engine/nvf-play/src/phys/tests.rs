@@ -16,6 +16,71 @@ fn sim() -> SimState {
     SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) }
 }
 
+#[test]
+fn repeated_cross_cell_parking_releases_only_the_previous_runtime_holder() {
+    let id = 0x0A00_0800;
+    let a = PhysCell::Exterior(-4, 17);
+    let b = PhysCell::Exterior(-4, 18);
+    let c = PhysCell::Exterior(-4, 19);
+    let mut p = state(true);
+    p.cells.extend([(a, LoadedCell { refs: vec![id], ..Default::default() }),
+        (b, LoadedCell::default()), (c, LoadedCell::default())]);
+    p.held.insert(id, 1);
+    p.ref_cell.insert(id, a);
+    let p0 = RefPose { form_id: id, position: [10.; 3],
+        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.], scale: 1. };
+    assert_eq!(p.world.add_ref(&p0, &[object(10., Motion::Static)]).bodies, 1);
+    let registration = p.world.current_frame_registration(id).expect("native registration");
+    for (from, to) in [(a, b), (b, c)] {
+        assert!(adopt_parked_frame_stream(&mut p.cells, &mut p.held,
+            &mut p.parked_frame_stream_holder, id, to));
+        assert_eq!(p.ref_cell.insert(id, to), Some(from));
+        assert_eq!(p.held.get(&id), Some(&2));
+        assert!(p.cells[&a].refs.contains(&id));
+        assert!(p.cells[&to].refs.contains(&id));
+        if from != a { assert!(!p.cells[&from].refs.contains(&id)); }
+    }
+    p.unload(c);
+    assert!(p.parked_frame_stream_holder.is_none());
+    assert_eq!(p.ref_cell.get(&id), Some(&a));
+    assert_eq!(p.world.current_frame_registration(id).as_ref(), Some(&registration));
+    p.cells.insert(c, LoadedCell::default());
+    assert!(adopt_parked_frame_stream(&mut p.cells, &mut p.held,
+        &mut p.parked_frame_stream_holder, id, c));
+    p.ref_cell.insert(id, c);
+    p.unload(a);
+    assert_eq!(p.held.get(&id), Some(&1));
+    assert_eq!(p.ref_cell.get(&id), Some(&c));
+    assert_eq!(p.world.current_frame_registration(id).as_ref(), Some(&registration));
+    p.unload(c);
+    assert!(p.parked_frame_stream_holder.is_none());
+    assert!(!p.held.contains_key(&id));
+    assert!(p.world.current_frame_registration(id).is_none());
+}
+
+#[test]
+fn temporary_parking_membership_does_not_capture_a_preexisting_stream_holder() {
+    let id = 7;
+    let a = PhysCell::Exterior(-4, 17);
+    let b = PhysCell::Exterior(-4, 18);
+    let c = PhysCell::Exterior(-4, 19);
+    let mut cells = BTreeMap::from([(a, LoadedCell { refs: vec![id], ..Default::default() }),
+        (b, LoadedCell { refs: vec![id], ..Default::default() }), (c, LoadedCell::default())]);
+    let mut held = HashMap::from([(id, 2)]);
+    let mut extra = None;
+    assert!(adopt_parked_frame_stream(&mut cells, &mut held, &mut extra, id, b));
+    assert!(extra.is_none());
+    assert!(adopt_parked_frame_stream(&mut cells, &mut held, &mut extra, id, c));
+    assert_eq!(extra, Some((id, c)));
+    assert_eq!(held.get(&id), Some(&3));
+    assert!(cells[&a].refs.contains(&id));
+    assert!(cells[&b].refs.contains(&id));
+    cells.get_mut(&c).unwrap().refs.push(id);
+    assert!(!adopt_parked_frame_stream(&mut cells, &mut held, &mut extra, id, a));
+    assert_eq!(extra, Some((id, c)));
+    assert_eq!(held.get(&id), Some(&3));
+}
+
 fn play_data() -> PlayData {
     let lo: &'static fnv_esm::LoadOrder<'static> = Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).expect("empty load order")));
     let schema: &'static fnv_esm::Schema = Box::leak(Box::default());

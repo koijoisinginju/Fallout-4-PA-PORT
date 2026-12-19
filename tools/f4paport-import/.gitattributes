@@ -1,3 +1,5 @@
 # The source preflight verifies these exact Python source and roster bytes.
 source_only/** -text
 stage_support.py text eol=lf
+# Top-level importer modules are SHA-pinned by the vanilla and armor source jobs.
+/*.py text eol=lf

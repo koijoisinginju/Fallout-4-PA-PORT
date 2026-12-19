@@ -30,14 +30,14 @@ TRUSTED_BUNDLE = {
     "export_frame_donor.py": "1fcc5f340a0112ea037f96826f8f1576b718b17fd99cb33d0ef99573cda16cca",
     "glove_webbing.py": "bd399c95f56ab6c2b1f5a193e02c8e387de0cb6a2b86025b461d69c9cc95e3db",
     "kf_linear_blocks.py": "95c18d86f4e872df8024b39a1541d51e0f77bd3f2921a5a960c241240584916d",
-    "native_wear_tracks.py": "f482e9a5dd1668d8217ee7bf21efd0b3a83ff2d59bcaadd15a9c15a4296756f0",
+    "native_wear_tracks.py": "b184ff600d5bac2e06c71b638e4d057b69b501f4f82ecd9408b7868fd87140ca",
     "native_wearer_rig.py": "c0b74e04de511ed0d16a5a912d832052cc997827f1842a83c6e7f7f42a990865",
     "native_wearer_tracks.py": "094d803f0a42b1565cd3570f58372b853d65dc50175e80c388be19bf854e5fa6",
     "paired_v35.py": "91682ba1f01a1cc7f618ac3372561ac2a866175574940100fd1f1b954b10c860",
     "paired_v42.py": "5179c28d72f8b977d270a257d1513b7042875c3b960d2a8aaa0fd5719cea769d",
-    "prepare_inputs.py": "e57b0efdf4e60be81bbf0e71891f4e4c09bde706cb084acd2f9152b5b9bf204b",
-    "prepare_runtime.py": "82063bb5f08a1239510f0af27b5e2aa6e62cbf514af258eebe8c1c462e6a380a",
-    "stage_next_worn.py": "0f45fd15fdb45741a276e848c722d23cb4052383bf0d9a3a4c73f1556c4924fd",
+    "prepare_inputs.py": "b30ace0075869382fa3ee80afc48ae7c32e64749c67a4680ee2dafe1eda2f170",
+    "prepare_runtime.py": "287b7e51e23e6376e495a7412ece5b8d3008f05478904ad3ca09cd1490b7f76e",
+    "stage_next_worn.py": "e7835bb77ce733dce0991a23415daf7377ece5adf3208a1a76096e0bb6694ccd",
     "stock_pose_audit.py": "42931b7119667c223db67b9b1614dfe6c74b6cd8b31c63e7250f9f0083756752",
     "transition_arms.py": "9836fce52be32a7dd0665a0ce8697de1e8f8f216decbd71d3a9635796bb798b1",
     "transition_donors.py": "5068a06e77b20b37bf0c40dadd6f88b0474eaf1bf30170185c328f255858f497",
@@ -51,7 +51,7 @@ TRUSTED_BUNDLE = {
     "worn_chain_v70.py": "27b20eea1019affb9e59f5faa57a9a537703f89990f54c96d40f10da08cc351e",
     "worn_chain_v87.py": "659ef2923432335201291fd7a1d6da4b5d8bfce6f5724a17bf77a294970f4515",
     "worn_fit_v87.py": "9f6bd76654eee8441b552eff0d6ca9e4e7ccc115bef73e61298c9415dd912070",
-    "worn_source.py": "653ee2be29b2214f4b121a09650b4a5bf4e180441427129ffd093bb6c79b46b1"
+    "worn_source.py": "d3118e4f069c5cb62b122bd1f04de66edf88186118394b545b5718d2fc51cfe2"
 }
 CELL, WORLD = 0x000DAC3B, 0x000DA726
 FRAME, FURN, USE, ENTER, STAND, EXIT, SCRIPT = range(0x01000800, 0x01000807)

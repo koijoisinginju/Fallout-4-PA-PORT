@@ -184,6 +184,9 @@ pub(super) struct SourceFrame {
     fit:ApprovedFit,
     slots:Vec<usize>,
     rear:usize,
+    // Optional /3-only exact wearable auxiliaries authored on frames 253–260.
+    // The ordinary Worn controller and 64-channel shell are not modified.
+    fitted_startup:Option<Vec<[super::Pose;13]>>,
 }
 impl SourceFrame {
     pub(super) fn verify(input:&fnv_install::fo4_port::source_contract::fitted::FittedInputs,
@@ -205,7 +208,8 @@ impl SourceFrame {
         let slots=skin.bones.iter().map(|n|pairs.native_bones.iter().position(|x|x==n))
             .collect::<Option<Vec<_>>>()?;
         let rear=pairs.native_bones.iter().position(|n|n=="pelvis_armor")?;
-        Some(Self{skin,fit,slots,rear})
+        let fitted_startup=verified_fitted_startup(&frames,pairs);
+        Some(Self{skin,fit,slots,rear,fitted_startup})
     }
 }
 
@@ -282,6 +286,7 @@ pub(super) fn intro_frame(pair: &mut super::PosePair, at: f32) -> Option<()> {
     let cohort=pair.source.clone();
     let fit=match cohort.as_ref(){Some(p)=>&p.1.as_ref()?.fit,None=>approved_fit()?};
     let lo=at.floor() as usize; let hi=(lo+1).min(7);
+    pair.armor_local=None; // this separately authored startup clock isn't the action lane
     pair.native_frame=fit.startup[lo].iter().zip(&fit.startup[hi])
         .map(|(&a,&b)|a.mix(b,at.fract())).collect();
     pair.native_thigh_lock=0.;
@@ -477,4 +482,86 @@ pub(crate) fn pose(
         *original=Visibility::Hidden;
         *visibility=Visibility::Inherited;
     }
+}
+
+type WearableMatrices=std::collections::BTreeMap<String,Mat4>;
+
+fn wearable_native(names:&[String],poses:&[super::Pose])->Option<WearableMatrices> {
+    if names.len()!=64||poses.len()!=names.len(){return None;}
+    let mut raw=WearableMatrices::new();
+    for (n,p) in names.iter().zip(poses) {
+        if !p.valid()||raw.insert(n.clone(),pose_matrix(*p)).is_some(){return None;}
+    }
+    Some(raw)
+}
+fn complete_wearable_locals(raw:&mut WearableMatrices,
+    locals:[super::armor_local13::Local;super::armor_local13::WIDTH])->Option<()> {
+    use super::armor_local13::{DRIVER,NAMES};
+    for ((name,parent),local) in NAMES.into_iter().zip(DRIVER).zip(locals) {
+        let x=*raw.get(parent)?*local.matrix()?;
+        if !x.is_finite()||x.determinant()<=1e-8||raw.insert(name.into(),x).is_some(){return None;}
+    }
+    Some(())
+}
+fn verified_fitted_startup(
+    authored:&std::collections::BTreeMap<String,std::collections::BTreeMap<String,super::Pose>>,
+    pairs:&super::Pairs,
+)->Option<Vec<[super::Pose;13]>> {
+    use super::armor_local13::NAMES;
+    let walk=pairs.clips.get("armor_walk")?;
+    // Same independently measured walk landmarks as original calibration.
+    // No extrapolation from a static Worn or neutral transform.
+    for (frame,index) in [(315,0),(330,15),(363,48)] {
+        let row=authored.get(&frame.to_string())?;
+        let mut raw=wearable_native(&pairs.native_bones,walk.native_frame.get(index)?)?;
+        complete_wearable_locals(&mut raw,*walk.armor_local.get(index)?)?;
+        for name in NAMES {
+            let want=*row.get(name)?;
+            let (scale,rotation,pos)=raw.get(name)?.to_scale_rotation_translation();
+            let q=Quat::from_array(want.1).normalize();
+            if !want.valid() || !scale.abs_diff_eq(Vec3::ONE,0.00002)
+                || pos.distance(Vec3::from_array(want.0))>0.002
+                || rotation.dot(q).abs()<0.999999 {return None;}
+        }
+    }
+    (253..=260).map(|frame| {
+        let row=authored.get(&frame.to_string())?;
+        let joints=NAMES.into_iter().map(|name| {
+            let p=*row.get(name)?;
+            p.valid().then_some(p)
+        }).collect::<Option<Vec<_>>>()?;
+        joints.try_into().ok()
+    }).collect()
+}
+pub(crate) fn fitted_armor_startup_sample(pair:&super::PosePair)->Option<super::RefSample> {
+    let s=pair.authored_sample?;
+    (pair.armor_local.is_none() && s.lower_frame>=253 && s.lower_frame<=s.upper_frame
+        && s.upper_frame<=260 && s.upper_frame-s.lower_frame<=1
+        && (0. ..=1.).contains(&s.fraction)).then_some(s)
+}
+
+/// Current committed Worn raw wearable palette. Child locals follow the exact
+/// corrected parent selection, including a solved upper-body override; the
+/// original mechanical body still uses its independent unchanged 64 lanes.
+pub(crate) fn fitted_armor_worn_palette(pair:&super::PosePair)->Option<std::collections::BTreeMap<String,Mat4>> {
+    let source=pair.source.as_ref()?;
+    let src=source.1.as_ref()?;
+    let mut raw=wearable_native(&source.0.native_bones,&pair.native_frame)?;
+    if let Some(sample)=fitted_armor_startup_sample(pair) {
+        let stored=src.fitted_startup.as_ref()?;
+        let start=stored.get(usize::from(sample.lower_frame-253))?;
+        let end=stored.get(usize::from(sample.upper_frame-253))?;
+        for ((name,left),right) in super::armor_local13::NAMES.into_iter().zip(start).zip(end) {
+            let exact=left.mix(*right,sample.fraction);
+            if !exact.valid()||raw.insert(name.into(),pose_matrix(exact)).is_some(){return None;}
+        }
+    } else {
+        // Existing Worn/locomotion lane: same parent composition and clock.
+        complete_wearable_locals(&mut raw,pair.armor_local?)?;
+    }
+    let basis=matrix(&src.skin.model_basis);
+    raw.into_iter().map(|(k,v)| {
+        let w=basis*v;
+        (w.is_finite()&&w.determinant()>1e-8).then_some((k,w))
+    }).collect()
 }

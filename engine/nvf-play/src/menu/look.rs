@@ -10,6 +10,8 @@
 //! - Without the game's files the same layout is drawn with Bevy's font and plain lines.
 
 use super::barter::{self, Flow};
+mod exchange;
+pub(super) use exchange::draw_exchange;
 use crate::pipboy::items::{tiles_in, Info};
 use super::model::{Category, Command, Folder, FolderRow, MenuModel, Mode, Quantity, Row, Side};
 use super::{AmountMeter, CategoryTitle, CmdButton, RowButton};

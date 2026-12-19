@@ -162,7 +162,7 @@ mod tests {
         let src = checked_image(2,2,1,TextureFormat::Rgba16Float,[px(100.),px(-50.),px(30.),px(7.)].concat()).unwrap();
         let map = UvMap {side:2, rows:vec![[0,0],[65534,65534],[32767,32767],[65535,65535]]};
         let dst = project(&src,&map).unwrap().data.unwrap();
-        let read = |i| half::f16::from_le_bytes([dst[i*8],dst[i*8+1]]).to_f32();
+        let read = |i: usize| half::f16::from_le_bytes([dst[i*8],dst[i*8+1]]).to_f32();
         assert_eq!([read(0),read(1),read(2),read(3)], [100.,7.,21.75,0.]);
     }
 }

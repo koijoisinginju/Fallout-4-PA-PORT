@@ -16,6 +16,31 @@ pub struct UseFurniture {
     pub reference: u32,
 }
 
+/// One post-physics sample for the wearable clock, not a second collision state.
+/// A genuine impact wins over a small step when several fixed steps share an update.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct PowerFrameContact {
+    pub incidental: bool,
+    pub impact: Option<f32>,
+    pub air_seconds: f32,
+    pub drop: f32,
+    pub jump_requested: bool,
+    pub sneak_requested: bool,
+    pub input_accepted: bool,
+}
+
+impl PowerFrameContact {
+    pub(crate) fn record(&mut self, incidental: bool, impact: Option<f32>, air: f32, drop: f32) {
+        if self.impact.is_some_and(|old| incidental || impact.is_none_or(|v| v <= old)) {
+            return;
+        }
+        self.air_seconds = air;
+        self.drop = drop;
+        self.incidental = incidental;
+        self.impact = impact.filter(|_| !incidental);
+    }
+}
+
 /// Furniture holding the player.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
 pub struct PlayerSeat {
@@ -53,8 +78,9 @@ pub struct PlayerSeat {
     pub power_frame_transition: bool,
     /// Presentation data for grounded movement in power armor only.
     pub power_frame_run_cap: Option<f32>,
-    /// (Last requested sneak posture, stationary transition playing).
-    pub power_frame_crouch: Option<(bool, bool)>,
+    /// Forward magnitude in the sprung body frame; raw intent remains available to sprint.
+    pub power_frame_forward: Option<f32>,
+    pub power_frame_contact: PowerFrameContact,
     /// Ordinary armor landing still owns ground locomotion.
     pub power_frame_landing_hold: bool,
 }
@@ -64,6 +90,8 @@ impl PlayerSeat {
     /// put the character back at the furniture's position in the place just left.
     pub fn travelled(&mut self) {
         self.power_frame_transition = false;
+        self.power_frame_forward = None;
+        self.power_frame_contact = PowerFrameContact::default();
         let carried = self.frame_input.owner().is_some();
         self.frame_input.parked(None);
         if carried || self.hold.is_some() || self.on.is_some() {

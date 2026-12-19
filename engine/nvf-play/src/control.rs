@@ -101,6 +101,65 @@ impl Orbit {
     }
 }
 
+/// Independent input and locomotion state for the occupied /2 frame.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameCamera {
+    manual: bool,
+    hold_age: Option<f32>,
+    steering: bool,
+    returning: bool,
+}
+
+const FRAME_POV_TAP_MAX: f32 = 0.22;
+
+impl FrameCamera {
+    fn update_hold(&mut self, orbit: &mut Orbit, pov: &mut Pov, input: OrbitInput) {
+        if !input.allowed || (self.hold_age.is_some() && !input.down && !input.released) {
+            self.cancel_hold(orbit);
+            return;
+        }
+        if input.pressed {
+            self.hold_age = Some(0.0);
+            self.returning = false;
+            orbit.held = *pov == Pov::Third;
+            orbit.moved = false;
+        } else if let Some(age) = &mut self.hold_age {
+            *age += input.elapsed;
+        }
+        if input.released {
+            if let Some(age) = self.hold_age.take() {
+                let tap = !orbit.moved && age < FRAME_POV_TAP_MAX && input.toggle_on_tap;
+                orbit.held = false;
+                if tap {
+                    *pov = match *pov { Pov::First => Pov::Third, Pov::Third => Pov::First };
+                    *orbit = Orbit::default();
+                }
+                self.returning = !tap && orbit.active();
+            }
+        }
+    }
+
+    fn cancel_hold(&mut self, orbit: &mut Orbit) {
+        if self.hold_age.take().is_some() {
+            self.returning = orbit.active();
+            (orbit.held, orbit.moved) = (false, false);
+        }
+    }
+
+    fn steer_allowed(&self, relaxed: bool) -> bool {
+        relaxed && self.hold_age.is_none() && !self.returning
+    }
+}
+
+struct OrbitInput {
+    allowed: bool,
+    pressed: bool,
+    down: bool,
+    released: bool,
+    toggle_on_tap: bool,
+    elapsed: f32,
+}
+
 /// The camera in front of the player looking back at them, while the character creator
 /// is open (`crate::creator`) [design, docs/spec-notes/character-creator.md §5].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,6 +208,7 @@ pub struct PlayerControl {
     /// Third-person camera distance behind the pivot, game units.
     pub distance: f32,
     pub orbit: Orbit,
+    pub frame_camera: FrameCamera,
     /// How long Ready Item has been held with the weapon out (a hold holsters).
     pub ready_held: Option<f32>,
     /// A Ready Item tap waiting [`DOUBLE_TAP`] for a second one (the player's Double-Tap
@@ -199,6 +259,7 @@ impl Default for PlayerControl {
             pov: Pov::First,
             distance: DEFAULT_DISTANCE,
             orbit: Orbit::default(),
+            frame_camera: FrameCamera::default(),
             ready_held: None,
             reload_wait: None,
             trigger: false,
@@ -220,6 +281,7 @@ impl PlayerControl {
     /// Cancel holds owned by the previous input device without performing their tap
     /// actions. Keep intentional toggles and the camera's angles [design, #2200].
     pub(crate) fn cancel_input_holds(&mut self) {
+        self.frame_camera.cancel_hold(&mut self.orbit);
         self.orbit.held = false;
         self.orbit.moved = false;
         self.ready_held = None;
@@ -229,10 +291,18 @@ impl PlayerControl {
         self.sprint_held = false;
     }
 
-    /// Whether the player's own view is from outside (third person, or circling), whatever a
-    /// conversation's close-up does with the camera.
+    /// The power frame leaves POV and orbit under the player's control.
+    pub(crate) fn frame_camera_manual(&self) -> bool {
+        self.frame_camera.manual
+    }
+
+    pub(crate) fn frame_pov_button_down(&self) -> bool {
+        self.frame_camera.hold_age.is_some()
+    }
+
+    /// Whether the player's own view is from outside, regardless of a conversation close-up.
     pub fn own_third_person(&self) -> bool {
-        self.pov == Pov::Third || self.orbit.active()
+        self.pov == Pov::Third || (!self.frame_camera.manual && self.orbit.active())
     }
 
     /// Whether the camera shows the player from outside: the player's own view, unless a
@@ -658,6 +728,8 @@ pub fn read_controls(
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     stance: Option<Res<crate::inertia::MovementInertia>>,
     campfire: Option<Res<crate::campfire::SecondAction>>,
+    seat: Option<Res<crate::furniture::PlayerSeat>>,
+    window: Query<&Window, With<bevy::window::PrimaryWindow>>,
 ) {
     if let Some(held) = held_sneak.as_deref_mut() {
         control.sneak = held.base(control.sneak);
@@ -674,8 +746,10 @@ pub fn read_controls(
         control.trigger = false;
         control.ready_held = None;
         control.reload_wait = None;
-        control.orbit.held = false;
-        control.sprint_held = false;
+        let c = &mut *control;
+        c.frame_camera.cancel_hold(&mut c.orbit);
+        c.orbit.held = false;
+        c.sprint_held = false;
         return;
     }
     read_stance(&input, stance.as_deref(), &mut control);
@@ -815,11 +889,37 @@ pub fn read_controls(
             Pov::Third => Pov::First,
         };
     }
-    if input.just_pressed(orbit_key) {
+    let frame = seat.as_deref().is_some_and(|s| s.power_frame_transition || s.power_frame_worn);
+    if frame && !c.frame_camera.manual {
+        // Take over from stock detachment/idle vanity without changing POV.
+        // Keep the current third-person direction; it eases home while idle.
+        c.orbit.free = false;
+        c.orbit.held = false;
+        c.orbit.moved = false;
+        if c.pov == Pov::First {
+            c.orbit = Orbit::default();
+        }
+    }
+    if !frame && c.frame_camera.manual && c.frame_camera.hold_age.is_none() {
+        c.frame_camera = FrameCamera::default();
+    } else {
+        c.frame_camera.manual = frame || c.frame_camera.hold_age.is_some();
+    }
+    if c.frame_camera.manual {
+        c.frame_camera.update_hold(&mut c.orbit, &mut c.pov, OrbitInput {
+            allowed: !input.suppressed() && !input.held(orbit_key)
+                && window.single().map_or(true, |w| w.focused),
+            pressed: input.just_pressed(orbit_key),
+            down: input.pressed(orbit_key),
+            released: input.just_released(orbit_key),
+            toggle_on_tap: pov_key.is_some(),
+            elapsed: real.as_ref().map_or_else(|| time.delta_secs(), |r| r.delta_secs()),
+        });
+    } else if input.just_pressed(orbit_key) {
         c.orbit.held = true;
         c.orbit.moved = false;
     }
-    if c.orbit.held && input.just_released(orbit_key) {
+    if !c.frame_camera.manual && c.orbit.held && input.just_released(orbit_key) {
         c.orbit.held = false;
         if !c.orbit.moved {
             // A held Orbit Camera let go unmoved changes nothing.
@@ -844,7 +944,9 @@ pub fn read_controls(
         c.distance = zoom(c.distance, scroll.delta.y);
     }
     // The player's tweak: drawing goes to first person, holstering to third [design: docs/design/tweaks.md].
-    if c.weapon_out != was_out && tweaks.as_ref().is_some_and(|t| t.pov_follows_weapon) {
+    if c.weapon_out != was_out && tweaks.as_ref().is_some_and(|t| t.pov_follows_weapon)
+        && !c.frame_camera.manual
+    {
         c.pov = if c.weapon_out { Pov::First } else { Pov::Third };
         info!("view: {:?} with the weapon {} (tweak)", c.pov, if c.weapon_out { "drawn" } else { "holstered" });
     }
@@ -936,22 +1038,52 @@ pub fn detach_camera(
     time: Res<Time>,
     state: Res<State<PlayState>>,
     switch: Res<DetachedCamera>,
-    seat: Res<crate::furniture::PlayerSeat>,
+    mut seat: ResMut<crate::furniture::PlayerSeat>,
     driven: Option<Res<crate::player::ViewDriven>>,
     mut control: ResMut<PlayerControl>,
     mut player: ResMut<Player>,
     mut intent: ResMut<MoveIntent>,
     mut spin: Local<f32>,
 ) {
+    seat.power_frame_forward = None;
     if *state.get() != PlayState::Playing {
         return;
     }
     let c = *control;
-    let free = switch.0 && c.pov == Pov::Third && !c.weapon_out && c.portrait.is_none() && !c.cinematic && seat.hold.is_none() && !driven.is_some_and(|d| d.0);
+    if c.frame_camera.manual {
+        // This is travel steering, not a detached mouse mode. While the bound
+        // orbit input is held, no readiness/slot change can consume the angle.
+        let relaxed = seat.power_frame_worn && !seat.power_frame_transition && !seat.moved_away
+            && c.pov == Pov::Third && !c.weapon_out && !c.aiming && !c.scene_cam
+            && c.talk_camera == 0.0 && c.portrait.is_none() && !c.cinematic
+            && seat.hold.is_none() && !driven.is_some_and(|d| d.0);
+        let steer_now = c.frame_camera.steer_allowed(relaxed);
+        control.frame_camera.steering = steer_now;
+        if steer_now {
+            let (heading, yaw, push, s) = steer(player.heading, c.orbit.yaw,
+                intent.forward, intent.right, *spin, time.delta_secs());
+            *spin = s;
+            if push > 0.0 {
+                player.heading = heading;
+                control.orbit.yaw = yaw;
+                // Keep raw keys for sprint and stance; only travel is redirected.
+                seat.power_frame_forward = Some(push);
+            }
+        } else {
+            *spin = 0.0;
+        }
+        return;
+    }
+    let free = switch.0 && c.pov == Pov::Third && !c.weapon_out
+        && c.portrait.is_none() && !c.cinematic && seat.hold.is_none()
+        && !driven.is_some_and(|d| d.0);
     if free != c.orbit.free {
         let o = &mut control.orbit;
         o.free = free;
-        if !free {
+        // An exit already owns its carried heading. Do not rotate its anchor
+        // to the orbit when the furniture takes movement back.
+        let armor_hold = seat.hold.is_some() && (seat.power_frame_worn || seat.power_frame_transition);
+        if !free && !armor_hold {
             // The player faces where the camera looked, and the camera stays behind them.
             player.heading = (player.heading + o.yaw).rem_euclid(std::f32::consts::TAU);
             player.pitch = (player.pitch + o.pitch).clamp(-crate::player::MAX_PITCH, crate::player::MAX_PITCH);
@@ -996,13 +1128,14 @@ pub fn place_camera(
             None => info!("crosshair: the eye's view"),
         }
     }
-    if !control.orbit.held && !control.orbit.free {
+    if !control.orbit.held && !control.orbit.free && !control.frame_camera.steering {
         // Swing back behind the player.
         let k = (-time.delta_secs() / ORBIT_RETURN).exp();
         let o = &mut control.orbit;
         (o.yaw, o.pitch) = (o.yaw * k, o.pitch * k);
         if o.yaw.abs() + o.pitch.abs() < 1e-3 {
             (o.yaw, o.pitch) = (0.0, 0.0);
+            control.frame_camera.returning = false;
         }
     }
     let (Some(p), Ok(mut t)) = (player, cams.single_mut()) else { return };
@@ -1031,7 +1164,7 @@ pub fn place_camera(
     t.rotation = space::look_rotation(heading, pitch);
     let shoulder = settings.map_or(DEFAULT_SHOULDER, |s| s.shoulder);
     // Detached, the camera keeps its shoulder wherever it looks.
-    let shoulder = if o.free { shoulder } else { orbit_shoulder(shoulder, o.yaw) };
+    let shoulder = if o.free || control.frame_camera.manual { shoulder } else { orbit_shoulder(shoulder, o.yaw) };
     let pivot = body.pivot.unwrap_or(eye);
     let (base, want) = third_person_spot(pivot, heading, pitch, shoulder, control.distance);
     // The camera is not pushed in by actors' hit volumes (combat C3).
@@ -1065,7 +1198,12 @@ pub fn place_camera(
     t.translation = space::to_bevy(out);
     // While circling, the camera does not look where the player does: aim from the eye.
     // Detached, what the player uses is what the camera looks at.
-    if third_view && (!control.orbit.active() || control.orbit.free) {
+    if third_view && (if control.frame_camera.manual {
+        control.frame_camera.hold_age.is_none() && !control.frame_camera.returning
+            && (!control.orbit.active() || control.frame_camera.steering)
+    } else {
+        !control.orbit.active() || control.orbit.free
+    }) {
         control.crosshair = Some(Crosshair::placed(out, heading, pitch, pivot));
     }
 }
@@ -1413,6 +1551,69 @@ mod tests {
         assert!(c.sprint_held);
         ControlLocks { movement: true, ..Default::default() }.apply(&mut i, &mut c);
         assert!(!c.sprint_held);
+    }
+
+    #[test]
+    fn frame_orbit_survives_draw_holster_and_aim_then_returns_once() {
+        let mut c = PlayerControl { pov: Pov::Third, ..Default::default() };
+        let mut seat = crate::furniture::PlayerSeat::default();
+        seat.power_frame_worn = true;
+        c.frame_camera.manual = true;
+        let mut app = app();
+        app.insert_resource(seat)
+            .insert_resource(DetachedCamera(true))
+            .insert_resource(Player { heading: 0.2, pitch: 0.1, eye_height: 70.0,
+                feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .init_resource::<MoveIntent>()
+            .insert_resource(c)
+            .add_systems(Update, detach_camera.after(read_controls));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyF);
+        app.update();
+        {
+            let mut c = app.world_mut().resource_mut::<PlayerControl>();
+            assert!(c.orbit.held && !c.orbit.free && c.frame_camera.manual);
+            (c.orbit.yaw, c.orbit.pitch, c.orbit.moved) = (2.4, -0.25, true);
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        let heading = app.world().resource::<Player>().heading;
+        for weapon_out in [true, false, true] {
+            let mut c = app.world_mut().resource_mut::<PlayerControl>();
+            c.weapon_out = weapon_out;
+            app.update();
+            let c = control(&app);
+            assert_eq!(c.pov, Pov::Third);
+            assert_eq!((c.orbit.yaw, c.orbit.pitch), (2.4, -0.25));
+            assert_eq!(app.world().resource::<Player>().heading, heading);
+            assert!(!c.frame_camera.steering && !c.orbit.free);
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyF);
+        app.update();
+        assert!(control(&app).frame_camera.returning && !control(&app).orbit.held);
+        app.update();
+        assert_eq!(control(&app).pov, Pov::Third);
+    }
+
+    #[test]
+    fn frame_tap_long_hold_and_cancel_do_not_overlap() {
+        let mut f = FrameCamera { manual: true, ..Default::default() };
+        let mut o = Orbit::default();
+        let mut pov = Pov::First;
+        let press = || OrbitInput { allowed: true, down: true, pressed: true,
+            released: false, toggle_on_tap: true, elapsed: 0.0 };
+        let release = |seconds| OrbitInput { allowed: true, down: false, pressed: false,
+            released: true, toggle_on_tap: true, elapsed: seconds };
+        f.update_hold(&mut o, &mut pov, press());
+        assert!(!o.held); // A held button in 1P is not an automatic view switch.
+        f.update_hold(&mut o, &mut pov, release(0.05));
+        assert_eq!(pov, Pov::Third);
+        f.update_hold(&mut o, &mut pov, press());
+        f.update_hold(&mut o, &mut pov, release(FRAME_POV_TAP_MAX + 0.1));
+        assert_eq!(pov, Pov::Third);
+        f.update_hold(&mut o, &mut pov, press());
+        f.update_hold(&mut o, &mut pov, OrbitInput { allowed: false, ..release(0.01) });
+        f.update_hold(&mut o, &mut pov, release(0.01));
+        assert_eq!(pov, Pov::Third);
+        assert!(f.hold_age.is_none() && !o.held);
     }
 
     #[test]

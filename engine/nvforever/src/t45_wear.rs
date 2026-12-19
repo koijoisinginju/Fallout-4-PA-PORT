@@ -13,9 +13,11 @@ pub(crate) mod grounding_trace;
 mod panel_fit;
 #[path = "t45_wear/outer_skin.rs"]
 mod outer_skin;
+#[path = "t45_wear/armor_local13.rs"]
+mod armor_local13;
 pub(crate) use fists::Status as FistsStatus;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize)]
 struct Pose([f32; 3], [f32; 4]);
 
 impl Pose {
@@ -43,6 +45,8 @@ struct Clip {
     root_motion_floor: Vec<[f32; 4]>,
     #[serde(default)]
     native_frame: Vec<Vec<Pose>>,
+    #[serde(skip)]
+    armor_local:Vec<[armor_local13::Local;armor_local13::WIDTH]>,
     #[serde(default)]
     native_pilot: Vec<Vec<Pose>>,
     #[serde(default)]
@@ -127,6 +131,10 @@ impl SourcePairs {
     }
     pub(crate) fn for_surface(data:&fnv_install::fo4_port::source_contract::fitted::FittedInputs)->Result<Self,&'static str> {
         let mut pairs=Self::verify(&data.native_pair_document)?;
+        if let Some(raw)=data.armor_worn_local13.as_deref() {
+            armor_local13::bind(raw,&data.native_pair_document,&mut pairs.0)
+                .ok_or("armor Worn local supplement did not match the selected clock")?;
+        }
         pairs.1=Some(inner_skin::SourceFrame::verify(data,&pairs.0)
             .ok_or("source frame skin or closed pose failed validation")?);
         Ok(pairs)
@@ -215,6 +223,7 @@ pub(crate) struct PosePair {
     object: Vec<Pose>,
     pilot: Vec<Pose>,
     native_frame: Vec<Pose>,
+    armor_local:Option<[armor_local13::Local;armor_local13::WIDTH]>,
     native_pilot: Vec<Pose>,
     native_thigh_lock: f32,
     pub(crate) worn_head: Transform,
@@ -235,12 +244,31 @@ impl PosePair {
         self.native_frame.iter().map(|p|(p.0,p.1))
     }
 
+    // 01: keep the admitted source and every non-action channel intact.
+    pub(crate) fn action_joint_names(&self) -> Option<&[String]> {
+        Some(self.source.as_ref()?.0.native_bones.as_slice())
+    }
+
+    pub(crate) fn with_action_lane(&self, lane: &[([f32; 3], [f32; 4])]) -> Option<Self> {
+        if self.action_joint_names()?.len() != 64 || self.native_frame.len() != 64
+            || lane.len() != 64 || !lane.iter().all(|&(t, q)| Pose(t, q).valid())
+        {
+            return None;
+        }
+        let mut result = self.clone();
+        for (out, &(t, q)) in result.native_frame.iter_mut().zip(lane) {
+            *out = Pose(t, q);
+        }
+        Some(result)
+    }
+
     fn same_render_pose(&self, rhs: &Self) -> bool {
         let same = |a: &[Pose], b: &[Pose]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && a.1 == b.1)
         };
         same(&self.object, &rhs.object) && same(&self.pilot, &rhs.pilot)
             && same(&self.native_frame, &rhs.native_frame) && same(&self.native_pilot, &rhs.native_pilot)
+            && self.armor_local==rhs.armor_local
             && self.native_thigh_lock == rhs.native_thigh_lock
     }
 
@@ -249,6 +277,7 @@ impl PosePair {
             source:None,
             object: c.frames[i].clone(), pilot: c.pilot_preview[i].clone(),
             native_frame: c.native_frame.get(i).cloned().unwrap_or_default(),
+            armor_local:c.armor_local.get(i).copied(),
             native_pilot: c.native_pilot.get(i).cloned().unwrap_or_default(),
             native_thigh_lock: c.native_thigh_lock,
             worn_head: Transform::IDENTITY,
@@ -265,6 +294,8 @@ impl PosePair {
             source:self.source.clone().or_else(||rhs.source.clone()),
             object: mix(&self.object,&rhs.object), pilot: mix(&self.pilot,&rhs.pilot),
             native_frame: mix(&self.native_frame,&rhs.native_frame),
+            armor_local:self.armor_local.zip(rhs.armor_local).map(|(a,b)|
+                std::array::from_fn(|i|a[i].blend(b[i],u))),
             native_pilot: mix(&self.native_pilot,&rhs.native_pilot),
             native_thigh_lock: self.native_thigh_lock + (rhs.native_thigh_lock - self.native_thigh_lock) * u,
             worn_head: crate::player_body::f4pa_head::blend(self.worn_head, rhs.worn_head, u),
@@ -324,11 +355,44 @@ fn touchdown_gait(speed: Option<f32>, has_hard_land: bool) -> Gait {
 
 // Keep the initial compression, then allow a moving player to leave ordinary land.
 const LAND_WALK_HANDOFF: f32 = 0.35;
+// Native MT/JumpRunLand, jumpEndToRun annotation in original seconds.
+const LAND_RUN_HANDOFF: f32 = 0.30001;
+
+fn moving_landing(key: &str) -> bool {
+    matches!(key, "land_walk" | "land_run")
+}
+
+/// Reject relocation spikes rather than making them synthetic steps. Allow
+/// normal sprint travel on slow frames; never consume a whole cycle at once.
+fn stride_advance(distance: f32, dt: f32, stride: f32) -> f32 {
+    if !(dt.is_finite() && dt > 0.0 && stride.is_finite() && stride > 1.0
+        && distance.is_finite() && distance >= 0.0 && distance < stride
+        && distance <= (1024.0 * dt.min(0.1)).max(24.0)) {
+        return 0.0;
+    }
+    distance / stride
+}
+
+/// Presentation only. Compare achieved movement, not a toggle or the FO4
+/// root rate. Both thresholds are in retargeted world units/second; use
+/// hysteresis to avoid restarting the pair when a speed modifier oscillates.
+fn fast_sneak(speed: f32, walking: bool, was_fast: bool) -> bool {
+    !walking && speed.is_finite() && speed >= if was_fast { 100.0 } else { 132.0 }
+}
+
+
+// Measured horizontal travel at the shared gait clock, never requested speed.
+fn overlay_speed(distance: f32, dt: f32) -> f32 {
+    if !(dt.is_finite() && dt > 0.0) { return 0.0; }
+    let speed = distance / dt;
+    if speed.is_finite() { speed.max(0.0) } else { 0.0 }
+}
 
 fn landing_selection(
     gait: Gait, elapsed: f32, duration: f32, touchdown: Option<f32>, has_hard_land: bool, moving: bool,
+    incidental: bool,
 ) -> Option<Gait> {
-    if touchdown.is_some() || gait.air() {
+    if !incidental && (touchdown.is_some() || gait.air()) {
         Some(touchdown_gait(touchdown, has_hard_land))
     } else if gait.landing() && elapsed < duration
         && !(gait == Gait::Land && moving && elapsed >= LAND_WALK_HANDOFF) {
@@ -344,6 +408,10 @@ fn ground_selection(
 ) -> Gait {
     use Gait::*;
     let candidate = match (previous, desired) {
+        // Interrupt either stationary transition on movement. The capsule
+        // has already accepted or rejected the stance in sync_sneak_heights.
+        (a, b) if b.distance_phase() && (a.crouched() != b.crouched()
+            || matches!(a, CrouchIn | CrouchOut)) => b,
         (CrouchIn, x) if !x.crouched() => CrouchOut,
         (CrouchOut, x) if x.crouched() => CrouchIn,
         (CrouchIn, _) if active => CrouchIn,
@@ -393,6 +461,15 @@ const CROUCH_DIRECTIONS: [&str; SECTORS] = [
     "crouch_walk_backward", "crouch_walk_backwardleft", "crouch_walk_left", "crouch_walk_forwardleft",
 ];
 
+const READY_RUN: [&str; SECTORS] = [
+    "fists_run_forward", "fists_run_forwardright", "fists_run_right", "fists_run_backwardright",
+    "fists_run_backward", "fists_run_backwardleft", "fists_run_left", "fists_run_forwardleft",
+];
+const SNEAK_RUN: [&str; SECTORS] = [
+    "crouch_run", "crouch_run_forwardright", "crouch_run_right", "crouch_run_backwardright",
+    "crouch_run_backward", "crouch_run_backwardleft", "crouch_run_left", "crouch_run_forwardleft",
+];
+
 fn sector(local: Vec2, previous: usize) -> usize {
     use std::f32::consts::{FRAC_PI_4, PI, TAU};
     let angle = local.x.atan2(local.y);
@@ -418,6 +495,33 @@ fn movement_clip(gait: Gait, direction: usize) -> &'static str {
     }
 }
 
+/// Keep the donor fixed throughout a one-shot even if the keys change.
+/// On landing re-evaluate travel, not the takeoff request. MT has no
+/// sideways jump recovery here: never play a forward one over a strafe.
+#[allow(clippy::too_many_arguments)]
+fn native_motion_key(
+    gait: Gait, direction: usize, ready_fists: bool, fast: bool,
+    advancing: bool, walk: bool, previous: Gait, prev_key: &'static str, touchdown: bool,
+    has: impl Fn(&str) -> bool,
+) -> &'static str {
+    let ordinary = movement_clip(gait, direction);
+    let candidate = match gait {
+        Gait::Run if ready_fists => READY_RUN[direction],
+        Gait::CrouchWalk if fast => SNEAK_RUN[direction],
+        Gait::Jump | Gait::Fall | Gait::Land if previous == gait && !touchdown => prev_key,
+        Gait::Jump if advancing => if walk { "jump_walk" } else { "jump_run" },
+        Gait::Fall if previous == Gait::Jump => match prev_key {
+            "jump_walk" => "fall_walk",
+            "jump_run" => "fall_run",
+            _ => ordinary,
+        },
+        Gait::Fall if advancing => if walk { "fall_walk" } else { "fall_run" },
+        Gait::Land if advancing => if walk { "land_walk" } else { "land_run" },
+        _ => ordinary,
+    };
+    if has(candidate) { candidate } else if has(ordinary) { ordinary } else { gait.name() }
+}
+
 /// Play cues crossed by the displayed pair, including a loop boundary.
 fn playhead_cues(clip: &Clip, key: &str, old: f32, now: f32, looped: bool,
                  step: Option<crate::fo4_port::Cue>, out: &mut MessageWriter<crate::fo4_port::Cue>) {
@@ -438,13 +542,24 @@ fn playhead_cues(clip: &Clip, key: &str, old: f32, now: f32, looped: bool,
             "FootSprintLeft" => step.map(|_| Cue::StepSprint),
             "FootSprintRight" => step.map(|_| Cue::StepSprintRight),
             "PowerArmorHardLanding" => Some(Cue::HardLand),
-            "JumpDown" if key == "land" => Some(Cue::Land),
+            "JumpDown" if key == "land" || moving_landing(key) => Some(Cue::Land),
+            "JumpUp" if matches!(key, "jump_up" | "jump_walk" | "jump_run") => Some(Cue::Jump),
+            "FootUp" if matches!(step, Some(Cue::StepWalk | Cue::StepRun | Cue::StepSneak)) => Some(Cue::FootUp),
+            "SoundPlay.WPNHandPowerArmorAttackA" if key.starts_with("fists_attack_") => Some(Cue::FistsAttackA),
+            "SoundPlay.WPNHandPowerArmorAttackB" if key.starts_with("fists_attack_") => Some(Cue::FistsAttackB),
+            "SoundPlay.WPNHandPowerArmorAttackC" if key.starts_with("fists_attack_") => Some(Cue::FistsAttackC),
+            "SoundPlay.WPNHandPowerArmorAttackD" if key.starts_with("fists_attack_") => Some(Cue::FistsAttackD),
             "SoundPlay.WPNUnarmedDraw" => Some(Cue::FistsDraw),
             "SoundPlay.WPNUnarmedSheathe" => Some(Cue::FistsHolster),
             "weaponSwing" => Some(Cue::FistsSwing),
             _ => None,
         };
-        if let Some(cue) = cue { out.write(cue); }
+        if let Some(cue) = cue {
+            if crate::fo4_port::trace_sound() {
+                info!("F4PAPORT MARKER clip={key} native={at:.7} from={old:.7} to={now:.7} marker={name} cue={cue:?}");
+            }
+            out.write(cue);
+        }
     };
     if !clip.audio_keys.is_empty() {
         let mut last = None;
@@ -503,8 +618,25 @@ impl LandedIdle {
     }
 }
 
+/// Authoritative post-physics sample; travel is right/forward displacement in
+/// game units. An impact names its selected clip only on the triggering update.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WornMotion {
+    pub(crate) tick: u32,
+    pub(crate) wearer: u32,
+    pub(crate) frame: u32,
+    pub(crate) travel: Vec2,
+    pub(crate) sneak: bool,
+    pub(crate) grounded: bool,
+    pub(crate) incidental: bool,
+    pub(crate) impact: Option<&'static str>,
+    pub(crate) key: &'static str,
+    pub(crate) phase: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct Clock {
+    impact: Option<&'static str>,
     source:Option<std::sync::Arc<SourcePairs>>,
     gait: Gait,
     t: f32,
@@ -515,6 +647,7 @@ pub(crate) struct Clock {
     last_intent: Vec2,
     clip_key: Option<&'static str>,
     direction: usize,
+    travel_speed: f32,
     startup_trace_elapsed: f32,
     entry_age: f32,
     exit_elapsed: f32,
@@ -552,24 +685,36 @@ impl Clock {
     pub(crate) fn exit_observation_elapsed(&self)->f32 {self.exit_elapsed}
     pub(crate) fn fists_status(&self) -> FistsStatus { self.fists.status }
 
-    pub(crate) fn holds_landing_movement(&self) -> bool { self.gait == Gait::Land }
+    pub(crate) fn has_jump_marker(&self) -> bool {
+        let Some(source) = &self.source else { return false; };
+        let selected = self.clip_key.filter(|_| self.gait == Gait::Jump).unwrap_or("jump_up");
+        source.0.clips.get(selected).is_some_and(|clip| clip.audio_keys.iter().any(|(_, s)| s == "JumpUp"))
+    }
 
-    pub(crate) fn crouch_handoff(&self, sneak: bool) -> Option<(bool, bool)> {
-        let d = self.source.as_ref().map(|m|&m.0) .or_else(||data())?;
-        if !d.clips.contains_key("crouch_in") || !d.clips.contains_key("crouch_out") {
-            return None;
-        }
-        Some((sneak, matches!(self.gait, Gait::CrouchIn | Gait::CrouchOut)
-            && self.t < d.clips[self.gait.name()].duration))
+    pub(crate) fn holds_landing_movement(&self) -> bool {
+        self.gait == Gait::Land && !self.clip_key.is_some_and(moving_landing)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn motion(&self, tick: u32, wearer: u32, frame: u32, travel: Vec2,
+                         sneak: bool, grounded: bool, incidental: bool) -> Option<WornMotion> {
+        let d = self.source.as_ref().map(|m| &m.0).or_else(|| data())?;
+        let key = self.clip_key.unwrap_or_else(|| self.gait.name());
+        let phase = (self.t / d.clips.get(key)?.duration).clamp(0.0, 1.0);
+        Some(WornMotion { tick, wearer, frame, travel, sneak, grounded, incidental,
+            impact: self.impact, key, phase })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(&mut self, dt: f32, travel: Vec2, intent: Vec2, walk: bool,
                        sprint: bool, crouch: bool, grounded: bool, vertical: f32, touchdown: Option<f32>,
+                       incidental: bool,
                        combat: Option<&nvf_play::combat::Combat>, weapon: &nvf_play::combat::WeaponAnim,
                        control: &nvf_play::control::PlayerControl, strike_dt: f32, audio: &mut MessageWriter<crate::fo4_port::Cue>) -> Option<PosePair> {
         let source=self.source.clone();
         let d = source.as_ref().map(|m|&m.0) .or_else(||data())?;
+        self.impact = None;
+        let touchdown = touchdown.filter(|_| !incidental);
         if !self.started {
             self.started = true;
             // Keep the exact first seated pose even with movement held.
@@ -590,6 +735,12 @@ impl Clock {
         self.entry_age += dt.max(0.);
         let moving = intent.x.abs() + intent.y.abs() > 0.01;
         let distance = travel.length();
+        let speed = overlay_speed(distance, dt);
+        // A smoothed *measurement* keeps crouch and airborne clip selection
+        // stable when a rendered update contains zero or multiple fixed steps.
+        let alpha = 1.0 - (-dt.max(0.0) / 0.055).exp();
+        let measured = if speed <= 1024.0 && moving { speed } else { 0.0 };
+        self.travel_speed += (measured - self.travel_speed) * alpha;
         let direction = if distance > 0.001 { travel } else { intent };
         if direction.length_squared() > 0.000001 {
             self.direction = sector(direction, self.direction);
@@ -599,7 +750,8 @@ impl Clock {
         // The authored post-close first step is a short prelude, not a stationary
         // pose. Use it only for a real held-forward Walk at the handoff.
         let intro = self.entry_age * 30.;
-        if grounded && walk && forward && !sprint && !crouch && !reversed
+        if grounded && !incidental && touchdown.is_none() && !self.gait.air() && !self.gait.landing()
+            && walk && forward && !sprint && !crouch && !reversed
             && !control.weapon_out && !control.aiming && intro < 8.0
         {
             let c=&d.clips["armor_idle"];
@@ -619,12 +771,18 @@ impl Clock {
         let previous = self.gait;
         let prev_key = self.clip_key.unwrap_or_else(|| previous.name());
         let duration = d.clips[prev_key].duration;
-        let gait = if !grounded {
+        let duration = if prev_key == "land_run" && moving {
+            duration.min(LAND_RUN_HANDOFF)
+        } else { duration };
+        // During a passive descent inside the capsule step envelope continue
+        // the current stride. No Fall -> Land fallback after the seam either.
+        let gait = if !grounded && !incidental {
             if previous == Gait::Fall || vertical <= 0. { Gait::Fall } else { Gait::Jump }
         } else if let Some(landing) = landing_selection(
-            previous, self.t, duration, touchdown, d.clips.contains_key("hard_land"), moving,
+            previous, self.t, duration, touchdown, d.clips.contains_key("hard_land"), moving, incidental,
         ) {
-            if touchdown.is_some() || previous.air() {
+            if !incidental && (touchdown.is_some() || previous.air()) {
+                self.impact = Some(landing.name());
                 info!("F4PAPORT touchdown: speed {:?} units/s, clip {}", touchdown, landing.name());
             }
             landing
@@ -636,8 +794,12 @@ impl Clock {
                 |g| d.clips.contains_key(g.name()))
         };
         self.last_intent = intent;
-        let directional = movement_clip(gait, self.direction);
-        let key = if d.clips.contains_key(directional) { directional } else { gait.name() };
+        let ready_fists = control.weapon_out && combat.is_some_and(|c|
+            c.fists_id().is_some() && c.fists_id() == c.player_weapon());
+        let fast = fast_sneak(self.travel_speed, walk, prev_key.starts_with("crouch_run"));
+        let advancing = forward && !crouch && self.travel_speed > 1.0;
+        let key = native_motion_key(gait, self.direction, ready_fists, fast,
+            advancing, walk, previous, prev_key, touchdown.is_some(), |name| d.clips.contains_key(name));
         let c = &d.clips[key];
         let changed = gait != previous || key != prev_key || (grounded && touchdown.is_some());
         let old_t = self.t;
@@ -646,7 +808,7 @@ impl Clock {
             // The first impact compression is within the usual 180 ms
             // locomotion blend. Do not blend the heavy impact under freefall.
             self.from = if gait == Gait::HardLand { None } else { self.last.clone() };
-            self.landed_idle = if source.is_some() && keep_landing_stance(previous,gait,moving,distance) {
+            self.landed_idle = if source.is_some() && prev_key == "land" && keep_landing_stance(previous,gait,moving,distance) {
                 self.last.as_ref().filter(|p|p.approved_fit).and_then(|stance|{
                     let mut idle=PosePair::key(c,0);
                     idle.source=source.clone();
@@ -654,6 +816,7 @@ impl Clock {
                 })
             }else{None};
             self.t = if gait.distance_phase() && (previous.transition() || previous == Gait::Land
+                || previous.crouched() != gait.crouched()
                 || (previous.distance_phase() && prev_key != key && (previous == gait || key != gait.name()))) {
                 self.from.as_ref().map_or(0., |from| match_leg_phase(d, c, from))
             } else { 0. };
@@ -662,7 +825,9 @@ impl Clock {
             self.clip_key = Some(key);
         } else {
             let stride = clip_stride(c);
-            let dt = if gait.distance_phase() && stride > 1. { distance.clamp(0., 24.) * c.duration / stride } else { dt };
+            let dt = if gait.distance_phase() && stride > 1. {
+                stride_advance(distance, dt, stride) * c.duration
+            } else { dt };
             self.t += dt;
             self.t = if gait.looped() { self.t.rem_euclid(c.duration) } else { self.t.min(c.duration) };
         }
@@ -671,7 +836,7 @@ impl Clock {
             debug!("F4PAPORT worn sample: clip={key}, t={:.4}, distance={distance:.3}, changed={changed}", self.t);
         }
         let index = self.t/c.duration*(c.frames.len()-1) as f32;
-        let a = index.floor() as usize;
+        let a = (index.floor() as usize).min(c.frames.len()-1);
         let b = (a+1).min(c.frames.len()-1);
         let mut at = PosePair::key(c, a);
         let mut next = PosePair::key(c, b);
@@ -710,7 +875,7 @@ impl Clock {
         self.last = Some(shown.clone());
         let worn_head = shown.worn_head;
         let mut shown = self.fists.step(d,dt,shown,combat,control.weapon_out,control.aiming,weapon.attacks,
-            gait,intent,self.direction,self.t/c.duration,grounded,sprint,crouch,
+            gait,intent,self.direction,self.t/c.duration,speed,grounded || incidental,sprint,crouch,
             if weapon.equip_rate > 0. { weapon.equip_rate } else { 1. },strike_dt,audio);
         shown.worn_head = worn_head;
         shown.source=source.clone();
@@ -734,11 +899,15 @@ impl Clock {
                 self.landing_trace = (tick < 239 && next_age < 1.40 && grounded).then_some((tick+1, next_age));
             }
         }
-        if !self.fists.has_audio_clip() || (grounded && distance > 0.001) {
+        // A guard clip cannot own a landing marker. Keep physical contact
+        // (not the provisional airborne step) as the footfall gate.
+        if gait == Gait::Jump || gait.landing() || !self.fists.has_audio_clip() || (grounded && distance > 0.001) {
             use crate::fo4_port::Cue;
-            let step = (grounded && distance > 0.001).then_some(match gait {
+            let step = (grounded && distance > 0.001 && (gait.distance_phase()
+                || matches!(gait, Gait::WalkStart | Gait::WalkStop) || moving_landing(key))).then_some(match gait {
                 Gait::Sprint => Cue::StepSprint,
                 Gait::Run => Cue::StepRun,
+                Gait::Land if key == "land_run" => Cue::StepRun,
                 Gait::CrouchWalk => Cue::StepSneak,
                 _ => Cue::StepWalk,
             });
@@ -780,6 +949,64 @@ mod tests {
     }
 
     #[test]
+    fn ready_run_and_sneak_resolve_actual_sector_without_changing_relaxed_route() {
+        let select = |gait, d, raised, fast| native_motion_key(
+            gait, d, raised, fast, false, false, Gait::Idle, "armor_idle", false, |_| true,
+        );
+        for d in 0..SECTORS {
+            assert_eq!(select(Gait::Run, d, false, false), "armor_run");
+            assert_eq!(select(Gait::Run, d, true, false), READY_RUN[d]);
+            assert_eq!(select(Gait::CrouchWalk, d, false, true), SNEAK_RUN[d]);
+            assert_eq!(select(Gait::CrouchWalk, d, true, false), CROUCH_DIRECTIONS[d]);
+            assert_eq!(select(Gait::Sprint, d, true, false), "armor_sprint");
+            assert_eq!(native_motion_key(Gait::CrouchWalk,d,false,true,false,false,
+                Gait::CrouchWalk,"crouch_walk",false,|k| !k.starts_with("crouch_run")), CROUCH_DIRECTIONS[d]);
+        }
+        assert!(fast_sneak(156.0, false, false));
+        assert!(!fast_sneak(156.0, true, true));
+        assert!(!fast_sneak(118.0, false, false));
+        assert!(fast_sneak(118.0, false, true));
+        assert!(!fast_sneak(45.0, false, true));
+        assert!(!fast_sneak(f32::NAN, false, true));
+    }
+
+    #[test]
+    fn travel_recovers_through_native_one_shots_without_rearming() {
+        use Gait::*;
+        for (walk, takeoff, air, contact) in [(true, "jump_walk", "fall_walk", "land_walk"),
+                                               (false, "jump_run", "fall_run", "land_run")] {
+            let pick = |g, adv, prev, key, landed| native_motion_key(
+                g, 0, false, false, adv, walk, prev, key, landed, |_| true);
+            assert_eq!(pick(Jump, true, Walk, "armor_walk", false), takeoff);
+            assert_eq!(pick(Jump, false, Jump, takeoff, false), takeoff);
+            assert_eq!(pick(Fall, false, Jump, takeoff, false), air);
+            assert_eq!(pick(Land, true, Fall, air, true), contact);
+            assert_eq!(pick(Land, false, Land, contact, false), contact);
+            assert_eq!(pick(Land, false, Fall, air, true), "land");
+            assert_eq!(pick(HardLand, true, Fall, air, true), "hard_land");
+            assert!(moving_landing(contact));
+            assert!(!moving_landing("land"));
+            assert_eq!(native_motion_key(Land,0,false,false,true,walk,Fall,air,true,
+                |k| k == "land"), "land");
+        }
+        assert_eq!(landing_selection(Land,0.299, LAND_RUN_HANDOFF, None,true,true,false),Some(Land));
+        assert_eq!(landing_selection(Land,0.301, LAND_RUN_HANDOFF, None,true,true,false),None);
+    }
+
+    #[test]
+    fn distance_phase_preserves_low_fps_travel_but_rejects_warps() {
+        for fps in [15, 30, 60, 144] {
+            let dt = 1.0 / fps as f32;
+            let progress: f32 = (0..fps).map(|_| stride_advance(495.0 * dt, dt, 397.0)).sum();
+            assert!((progress - 495.0/397.0).abs() < 1e-5);
+        }
+        for distance in [f32::NAN, f32::INFINITY, -1., 500., 2048.] {
+            assert_eq!(stride_advance(distance, 1.0/60.0, 287.0), 0.);
+        }
+        assert_eq!(stride_advance(12., 0., 287.), 0.);
+    }
+
+    #[test]
     fn stationary_camera_facing_does_not_pick_body_turns() {
         for direction in 0..SECTORS {
             assert_eq!(movement_clip(Gait::Idle, direction), "armor_idle");
@@ -802,8 +1029,13 @@ mod tests {
         assert_eq!(pick(WalkStart, Walk, true, false, true), Walk);
         assert_eq!(pick(WalkStop, Walk, true, true, false), Walk);
         assert_eq!(pick(WalkStop, Idle, false, false, false), Idle);
-        assert_eq!(pick(Walk, CrouchWalk, false, true, false), CrouchIn);
-        assert_eq!(pick(CrouchIn, Walk, true, true, false), CrouchOut);
+        assert_eq!(pick(Walk, CrouchWalk, false, true, false), CrouchWalk);
+        assert_eq!(pick(CrouchWalk, Run, true, true, false), Run);
+        assert_eq!(pick(CrouchOut, CrouchWalk, true, false, true), CrouchWalk);
+        assert_eq!(pick(CrouchIn, CrouchWalk, true, true, false), CrouchWalk);
+        assert_eq!(pick(Idle, CrouchIdle, false, false, false), CrouchIn);
+        assert_eq!(pick(CrouchIdle, Idle, false, false, false), CrouchOut);
+        assert_eq!(pick(CrouchIn, Walk, true, true, false), Walk);
         assert_eq!(pick(CrouchOut, CrouchIdle, true, false, false), CrouchIn);
         assert_eq!(pick(CrouchIn, CrouchWalk, false, true, false), CrouchWalk);
         assert_eq!(pick(CrouchOut, Sprint, false, true, false), Sprint);
@@ -813,22 +1045,44 @@ mod tests {
     }
 
     #[test]
+    fn overlay_takes_attained_speed_and_stays_finite() {
+        assert_eq!(overlay_speed(5.0, 0.25), 20.0);
+        assert_eq!(overlay_speed(0.0, 0.01), 0.0);
+        for dt in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(overlay_speed(5.0, dt), 0.0);
+        }
+        for distance in [-1.0, f32::NAN, f32::INFINITY, f32::MAX] {
+            assert_eq!(overlay_speed(distance, 0.01), 0.0);
+        }
+    }
+
+    #[test]
+    fn passive_contacts_cannot_start_either_landing_path() {
+        for gait in [Gait::Fall, Gait::Jump, Gait::Walk] {
+            for speed in [None, Some(150.)] {
+                assert_eq!(landing_selection(gait, 0., 1., speed, true, true, true), None);
+            }
+        }
+        assert_eq!(landing_selection(Gait::Land, 0.2, 0.97, None, true, true, true), Some(Gait::Land));
+    }
+
+    #[test]
     fn normal_jumps_and_short_drops_keep_the_ordinary_landing() {
         for (air, speed) in [(Gait::Jump, 291.), (Gait::Fall, 291.), (Gait::Fall, 523.)] {
-            assert_eq!(landing_selection(air, 0., 1., Some(speed), true, false), Some(Gait::Land));
+            assert_eq!(landing_selection(air, 0., 1., Some(speed), true, false, false), Some(Gait::Land));
         }
-        assert_eq!(landing_selection(Gait::Fall, 0., 1., None, true, false), Some(Gait::Land));
+        assert_eq!(landing_selection(Gait::Fall, 0., 1., None, true, false, false), Some(Gait::Land));
     }
 
     #[test]
     fn ordinary_landing_recovers_early_only_with_movement_input() {
         let h = LAND_WALK_HANDOFF;
-        assert_eq!(landing_selection(Gait::Land, h - 0.01, 0.97, None, true, true), Some(Gait::Land));
-        assert_eq!(landing_selection(Gait::Land, h, 0.97, None, true, true), None);
-        assert_eq!(landing_selection(Gait::Land, h, 0.97, None, true, false), Some(Gait::Land));
-        assert_eq!(landing_selection(Gait::Land, 0.97, 0.97, None, true, false), None);
-        assert_eq!(landing_selection(Gait::HardLand, h, 1.23, None, true, true), Some(Gait::HardLand));
-        assert_eq!(landing_selection(Gait::Land, h, 0.97, Some(290.), true, true), Some(Gait::Land));
+        assert_eq!(landing_selection(Gait::Land, h - 0.01, 0.97, None, true, true, false), Some(Gait::Land));
+        assert_eq!(landing_selection(Gait::Land, h, 0.97, None, true, true, false), None);
+        assert_eq!(landing_selection(Gait::Land, h, 0.97, None, true, false, false), Some(Gait::Land));
+        assert_eq!(landing_selection(Gait::Land, 0.97, 0.97, None, true, false, false), None);
+        assert_eq!(landing_selection(Gait::HardLand, h, 1.23, None, true, true, false), Some(Gait::HardLand));
+        assert_eq!(landing_selection(Gait::Land, h, 0.97, Some(290.), true, true, false), Some(Gait::Land));
     }
 
     #[test]
@@ -838,10 +1092,10 @@ mod tests {
         assert_eq!(touchdown_gait(Some(900.01), true), Gait::HardLand);
         assert_eq!(touchdown_gait(Some(1200.), false), Gait::Land);
         assert_eq!(touchdown_gait(Some(f32::NAN), true), Gait::Land);
-        assert_eq!(landing_selection(Gait::Idle, 0., 1., Some(1200.), true, false), Some(Gait::HardLand));
-        assert_eq!(landing_selection(Gait::HardLand, 1.1, 1.23, None, true, false), Some(Gait::HardLand));
-        assert_eq!(landing_selection(Gait::HardLand, 1.23, 1.23, None, true, false), None);
-        assert_eq!(landing_selection(Gait::HardLand, 1.23, 1.23, Some(291.), true, false), Some(Gait::Land));
-        assert_eq!(landing_selection(Gait::Idle, 1.5, 1.5, None, true, false), None);
+        assert_eq!(landing_selection(Gait::Idle, 0., 1., Some(1200.), true, false, false), Some(Gait::HardLand));
+        assert_eq!(landing_selection(Gait::HardLand, 1.1, 1.23, None, true, false, false), Some(Gait::HardLand));
+        assert_eq!(landing_selection(Gait::HardLand, 1.23, 1.23, None, true, false, false), None);
+        assert_eq!(landing_selection(Gait::HardLand, 1.23, 1.23, Some(291.), true, false, false), Some(Gait::Land));
+        assert_eq!(landing_selection(Gait::Idle, 1.5, 1.5, None, true, false, false), None);
     }
 }

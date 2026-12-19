@@ -94,6 +94,7 @@ pub struct GroupRig {
     /// `SetAnimSequenceFrequency`, so clearing overrides restores the clip's own
     /// frequency while unmodded vanilla frames do zero per-rig work [design].
     freq_overridden: bool,
+    transition_playback: u64,
 }
 
 impl GroupRig {
@@ -108,7 +109,13 @@ impl GroupRig {
             last: None,
             run_time: false,
             freq_overridden: false,
+            transition_playback: 0,
         }
+    }
+
+    /// Conversation with a parked frame cannot start during either transition.
+    pub(crate) fn parked_for_interaction(&self) -> bool {
+        self.current.is_none() && self.next.is_none()
     }
 
     /// The model file it was drawn from.
@@ -117,6 +124,11 @@ impl GroupRig {
     }
 
     /// The entity of its node named `name` (a node its sequences may move).
+    pub(crate) fn transition_audio_status(&self, frame: u32, playback: u64) -> Option<bool> {
+        (self.form_id == frame && self.transition_playback == playback
+            && crate::fo4_port::is_t45_frame(&self.source)).then_some(self.current.is_some())
+    }
+
     pub fn node(&self, name: &str) -> Option<Entity> {
         self.nodes.get(name).copied()
     }
@@ -248,6 +260,7 @@ fn start(
     let clip_start = clip.start;
     commands.entity(root).insert(p);
     rig.freq_overridden = overridden;
+    rig.transition_playback = rig.transition_playback.wrapping_add(1);
     rig.current = Some((group, i));
     rig.next = None;
     // From its start, keys at the start time included; shown at its end, none.
@@ -267,7 +280,7 @@ pub fn drive(
     mut script: Option<ResMut<ScriptState>>,
     mut rigs: Query<(Entity, &mut GroupRig, Option<&mut Playing>, Option<&mut RigMaterials>, &GlobalTransform)>,
     mut sounds: MessageWriter<ObjectSound>,
-    mut fo4_sounds: MessageWriter<crate::fo4_port::Cue>,
+    mut fo4_sounds: MessageWriter<crate::fo4_port::OwnedTransitionCue>,
     actors: Query<&ActorRig>,
     sim: Option<Res<nvf_play::sim::SimState>>,
     mut for_actors: ResMut<ActorGroups>,
@@ -355,6 +368,7 @@ pub fn drive(
             rig.current = None;
             rig.next = None;
             rig.last = None;
+            rig.transition_playback = rig.transition_playback.wrapping_add(1);
             commands.entity(root).remove::<Playing>();
         }
         info!("playgroup: {} reset (Reset3DState)", game.data.name(on));
@@ -442,7 +456,11 @@ pub fn drive(
                         // still cross the key once; a new PlayGroup resets the time cursor.
                         let key = (p_start + seconds).min(p_ref.stop);
                         if passed(key, (t0, c0), (t, cycles), p_start) {
-                            fo4_sounds.write(cue);
+                            debug!("F4PAPORT frame {:08X}: {cue:?} crossed {:.6}s at {:.6}s",
+                                   rig.form_id, key - p_start, t - p_start);
+                            fo4_sounds.write(crate::fo4_port::OwnedTransitionCue {
+                                root, frame: rig.form_id, playback: rig.transition_playback, cue,
+                            });
                         }
                     }
                 }
@@ -598,9 +616,12 @@ impl Plugin for ObjectAnimsPlugin {
             .init_resource::<ActorGroups>()
             .add_message::<ObjectSound>()
             .add_message::<crate::fo4_port::Cue>()
+            .add_message::<crate::fo4_port::OwnedTransitionCue>()
+            .add_systems(Update, crate::fo4_port::play_transition.after(drive).after(nvf_play::PlaySet::Sync))
             .init_resource::<crate::fo4_port::TransitionSounds>()
             .add_systems(Startup, crate::fo4_port::load)
-            .add_systems(Update, crate::fo4_port::play.after(drive))
+            // Both the drawn frame and the player/paired clock write before playback.
+            .add_systems(Update, crate::fo4_port::play.after(drive).after(nvf_play::player::BodySet))
             .add_systems(Update, (script_drawn, drive).chain().after(nvf_play::PlaySet::Scripts).before(crate::advance_animations))
             // Before physics poses the collision from it (`nvf_play::phys::pose_groups`):
             // what was drawn last frame.

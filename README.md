@@ -4,12 +4,6 @@ An independent clean-room port of Fallout 4’s power armor to *Fallout: New Veg
 
 The project currently includes a working power armor frame.
 
-## Goodsprings
-
-| Enter | Run | Exit |
-| :---: | :---: | :---: |
-| <img src="https://raw.githubusercontent.com/koijoisinginju/Fallout-4-PA-PORT/3f982003f932036be9a103729a6fa635bd3a5c2c/enter.gif" width="240" alt="The Courier in a Vault 21 jumpsuit enters the armor in Goodsprings"> | <img src="https://raw.githubusercontent.com/koijoisinginju/Fallout-4-PA-PORT/3f982003f932036be9a103729a6fa635bd3a5c2c/run.gif" width="240" alt="Running in power armor through Goodsprings"> | <img src="https://raw.githubusercontent.com/koijoisinginju/Fallout-4-PA-PORT/3f982003f932036be9a103729a6fa635bd3a5c2c/exit.gif" width="240" alt="The Courier steps out of the armor"> |
-
 ## Getting started
 
 1. Install your own copies of *Fallout: New Vegas* and *Fallout 4*.
@@ -27,6 +21,7 @@ The project currently includes a working power armor frame.
 - **Exit:** Stand on the ground, look away from other interactive objects and hold **Activate** for at least half a second.
 - **Visibility:** `f4painvisframe` hides or shows the frame without removing it.
 - **Remove:** Open the console, click the empty frame you spawned, confirm its ID and enter `f4padespawn`.
+- **Armor parts:** Use `f4palist` to list the installed parts, then `f4paadd <key>` to add one part to your inventory. See [console commands and armor IDs](docs/F4PAPORT-commands.md).
 
 ## Building from source
 
@@ -47,11 +42,7 @@ The scripts download the required build inputs and converters. If auto-detection
 
 ## Roadmap
 
-- More Fallout 4 armor parts and sets.
-- Frame inventories and shared slots for mixing parts.
-- Durability, wear and repairs.
 - More movement, combat and grip animations in first and third person.
-- Sound and HUD refinements.
 
 ## Credits and licence
 

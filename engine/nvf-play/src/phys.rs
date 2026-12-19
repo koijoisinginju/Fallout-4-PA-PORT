@@ -184,6 +184,8 @@ pub struct PhysState {
     /// reference whose bounds reach over several loaded squares is in the world once, added
     /// with the first of them and removed with the last (#2795).
     held: HashMap<u32, u16>,
+    /// Extra stream membership injected by parking the one authored stock frame.
+    parked_frame_stream_holder: Option<(u32, PhysCell)>,
     /// Collision objects per model path, shared with the loader thread.
     models: Arc<ModelCache>,
     /// Cells being prepared on the loader thread.
@@ -269,6 +271,7 @@ impl Default for PhysState {
             reach: Arc::default(),
             reach_by_world: HashMap::new(),
             held: HashMap::new(),
+            parked_frame_stream_holder: None,
             models: Arc::default(),
             loader: loader::Loader::default(),
             #[cfg(test)]
@@ -449,6 +452,51 @@ pub struct LoadedCell {
     /// The landscape surface its terrain collides as (exterior squares with terrain):
     /// the LAND grid as stored or smoothed (`crate::smooth_terrain`).
     pub surface: Option<fnv_world::land_surface::Surface>,
+}
+
+// Track only the membership added by parking. Authored/overlap holders keep normal
+// streaming ownership. Validate both cells and counts before changing either list.
+fn adopt_parked_frame_stream(
+    cells: &mut BTreeMap<PhysCell, LoadedCell>,
+    held: &mut HashMap<u32, u16>,
+    extra: &mut Option<(u32, PhysCell)>,
+    id: u32,
+    target: PhysCell,
+) -> bool {
+    if extra.is_some_and(|(owner, _)| owner != id) {
+        return false;
+    }
+    let Some(to) = cells.get(&target) else { return false };
+    let count = to.refs.iter().filter(|&&r| r == id).count();
+    if count > 1 || (*extra == Some((id, target)) && count != 1) {
+        return false;
+    }
+    let prior = extra.filter(|&(_, previous)| previous != target).map(|(_, previous)| previous);
+    let remove_at = if let Some(from) = prior {
+        let Some(old) = cells.get(&from) else { return false };
+        let mut found = old.refs.iter().enumerate().filter(|&(_, &r)| r == id);
+        let Some((index, _)) = found.next() else { return false };
+        if found.next().is_some() || !held.get(&id).is_some_and(|&n| n > 0) {
+            return false;
+        }
+        Some((from, index))
+    } else {
+        None
+    };
+    let add = count == 0;
+    let Some(total) = held.get(&id).copied().unwrap_or(0).checked_add(u16::from(add))
+        .and_then(|n| n.checked_sub(u16::from(remove_at.is_some()))).filter(|&n| n > 0) else {
+        return false;
+    };
+    if add {
+        cells.get_mut(&target).expect("validated target").refs.push(id);
+    }
+    if let Some((from, index)) = remove_at {
+        cells.get_mut(&from).expect("validated previous holder").refs.remove(index);
+    }
+    held.insert(id, total);
+    *extra = (add || *extra == Some((id, target))).then_some((id, target));
+    true
 }
 
 /// The collision of a reference created at run time (a dropped item).
@@ -1302,6 +1350,9 @@ impl PhysState {
             debug!("physics cell {cell:?} no longer wanted before it was ready");
         }
         let Some(c) = self.cells.remove(&cell) else { return };
+        if self.parked_frame_stream_holder.is_some_and(|(_, holder)| holder == cell) {
+            self.parked_frame_stream_holder = None;
+        }
         self.forget_standing_near(cell);
         self.world.set_water(water_area(cell), None);
         if let PhysCell::Exterior(x, y) = cell {
@@ -1558,13 +1609,11 @@ impl PhysState {
             if !s.f4pa_spawned { return; }
         } else {
             if ctx.sim.refs.by_edid("T45StockFrameRef") != Some(r) { return; }
-            // A stock REFR can have multiple holders. Acquire the new one
-            // first, without disturbing the original grid's unload accounting.
-            if let Some(c) = self.cells.get_mut(&cell) {
-                if !c.refs.contains(&id) {
-                    c.refs.push(id);
-                    *self.held.entry(id).or_default() += 1;
-                }
+            // Keep the original streaming owner, but do not leave a trail of
+            // temporary owners when the same frame is moved again.
+            if !adopt_parked_frame_stream(&mut self.cells, &mut self.held,
+                &mut self.parked_frame_stream_holder, id, cell) {
+                return;
             }
             if self.ref_cell.insert(id, cell) != Some(cell) { self.bump_ref_cell_or_created(); }
         }

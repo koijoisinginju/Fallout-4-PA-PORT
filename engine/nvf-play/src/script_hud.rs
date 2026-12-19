@@ -383,6 +383,7 @@ fn draw(
     (data, mut images, formats, mut font): (Option<Res<GameData>>, ResMut<Assets<Image>>, Option<Res<CompressedImageFormatSupport>>, Local<Option<Face>>),
     (creator, creator_menu): (Option<Res<crate::creator::CreatorData>>, Option<Res<crate::creator::CreatorMenu>>),
     (frames, mut rebuild): (Query<Entity, With<SubtitleFrame>>, crate::interface::HudRebuild),
+    frame_menu: Option<Res<crate::frame_menu::FrameMenu>>,
 ) {
     // The HUD's scale changed (split screen): the frame made again at it, the lines on
     // screen drawn into it from the next frame.
@@ -394,6 +395,7 @@ fn draw(
         spawn_frame(&mut commands);
     }
     let (p, front, mut subs) = view(&hud, &script, &sim, player.as_deref(), creator.is_some());
+    let p = p.or_else(|| frame_menu.as_deref().and_then(crate::frame_menu::FrameMenu::panel));
     // No subtitles over the character creator; they are still logged [owner 2026-10-17].
     if creator_menu.is_some_and(|c| c.is_open()) {
         subs.on_screen.clear();
@@ -440,6 +442,10 @@ fn draw(
 /// `ScriptState::answer`.
 #[allow(clippy::too_many_arguments)]
 pub fn menu_keys(
+    exchange_roots: Query<&crate::frame_menu::ExchangeRoot>,
+    exchange_clicks: Query<(&PointerState, &crate::frame_menu::ExchangeButton), Changed<PointerState>>,
+    (wheel,mut reader): (Option<Res<Messages<bevy::input::mouse::MouseWheel>>>,
+        Local<bevy::ecs::message::MessageCursor<bevy::input::mouse::MouseWheel>>),
     keys: crate::pad::ActionButtons<KeyCode>,
     clicks: Query<(&PointerState, &BoxButton), Changed<PointerState>>,
     hud: Res<ScriptHud>,
@@ -447,12 +453,40 @@ pub fn menu_keys(
     mut script: ResMut<ScriptState>,
     creator: Option<Res<crate::creator::CreatorData>>,
     (tile_click, tiles): (Option<ResMut<crate::tiles::input::MessageClick>>, Option<Res<crate::tiles::vanilla::TileMenus>>),
+    (mut frame_menu, state): (Option<ResMut<crate::frame_menu::FrameMenu>>, Option<Res<State<crate::PlayState>>>),
 ) {
     let keys = keys.snapshot();
     use KeyCode::*;
+    let wheel_y = wheel.as_deref().map_or(0.0, |w| reader.read(w).map(|event| event.y).sum::<f32>());
     // A click on the box drawn from its tiles (T15a, `crate::tiles::input`), taken.
     let tile_click = tile_click.and_then(|mut c| c.0.take());
-    let Some(code) = script.rt.as_ref().and_then(|rt| rt.game.menu) else { return };
+    let code = script.rt.as_ref().and_then(|rt| rt.game.menu);
+    if let Some(menu) = frame_menu.as_deref_mut().filter(|m| m.is_open()) {
+        if code.is_some() {
+            menu.cancel(); // the ordinary script panel takes precedence
+        } else if state.as_deref().is_some_and(|s| *s.get() == crate::PlayState::Menu) {
+            if keys.just_pressed(Escape) {
+                menu.cancel();
+                return;
+            }
+            if menu.exchange().is_some() {
+                let drawn = exchange_roots.single().ok().map(|e| &e.0);
+                let click = exchange_clicks.iter().find(|(i,_)| **i == PointerState::Pressed).map(|(_,b)| *b);
+                menu.exchange_keys(drawn, &keys, click, wheel_y);
+                return;
+            }
+            // Never select the default row by opening the panel or merely moving a cursor.
+            if panel.view == menu.panel() {
+                if keys.just_pressed(ArrowUp) { panel.key(-1, true); }
+                if keys.just_pressed(ArrowDown) { panel.key(1, true); }
+                let clicked = clicks.iter().find(|(i, _)| **i == PointerState::Pressed).map(|(_, b)| b.0);
+                let confirmed = keys.any_just_pressed([Enter, NumpadEnter]).then(|| panel.framed()).flatten();
+                if let Some(row) = clicked.or(confirmed) { menu.choose(row); }
+            }
+            return;
+        }
+    }
+    let Some(code) = code else { return };
     if !crate::script::is_script_menu(code) {
         return;
     }

@@ -53,10 +53,16 @@ def outline(raw_data, name):
     data, _ = json.JSONDecoder().raw_decode(t)
     return data
 
-def axis_replay(a, names, other):
-    need(sha(other) == NATIVE64, 'wrong original-decoded native64 comparison')
-    roster = outline(other, 'native_bones')
-    walk = outline(other, 'armor_walk')['native_frame']
+def axis_replay(a, names, other, *, same_job_sha=None):
+    if same_job_sha is None:
+        need(sha(other) == NATIVE64, 'wrong original-decoded native64 comparison')
+        roster = outline(other, 'native_bones')
+        walk = outline(other, 'armor_walk')['native_frame']
+    else:
+        need(sha(other) == same_job_sha, 'wrong same-job native64 comparison')
+        document = json.loads(other)
+        roster = document['native_bones']
+        walk = document['clips']['armor_walk']['native_frame']
     need(len(roster) == len(set(roster)) == 64 and len(walk) > 48, 'incorrect main consumer channel count')
     pmax, qmin = (0.0, 1.0)
     for j, n in enumerate(roster):

@@ -528,16 +528,19 @@ struct Held {
 #[derive(Default,Resource)]
 pub(super) struct Journal {
     vis:Vec<(Entity,Visibility)>,
+    layers:Vec<(Entity,RenderLayers)>,
+    pub(super) result:Option<(Use,Phase,&'static str,bool)>,
+    pub(super) draw:Option<(Entity,Entity)>,
     world:Vec<(Entity,GlobalTransform)>,
     original_skin:Option<(Entity,SkinnedMesh)>,
     reported:Option<(u32,u32,&'static str,&'static str)>,
     last_native:Option<Held>,
     exit_seed:Option<Held>,
-    #[cfg(feature="f4paport-source-qa")]
-    captures:std::collections::BTreeSet<(u32,u8)>,
 }
 pub(super) fn restore(world:&mut World){
     world.resource_scope(|world,mut x:Mut<Journal>| {
+        x.result=None; x.draw=None;
+        for (e,l) in x.layers.drain(..){ if let Some(mut old)=world.get_mut::<RenderLayers>(e){*old=l;} }
         for (e,v) in x.vis.drain(..){ if let Some(mut old)=world.get_mut::<Visibility>(e){*old=v;} }
         for (e,t) in x.world.drain(..){ if let Some(mut old)=world.get_mut::<GlobalTransform>(e){*old=t;} }
         if let Some((e,skin))=x.original_skin.take(){if let Some(mut old)=world.get_mut::<SkinnedMesh>(e){*old=skin;}}
@@ -550,7 +553,26 @@ fn mix(a:Mat4,b:Mat4,t:f32,rigid:bool)->Mat4{
     let (_,rb,tb)=b.to_scale_rotation_translation();
     Mat4::from_rotation_translation(ra.slerp(rb,t).normalize(),ta.lerp(tb,t))
 }
+#[derive(Resource)]
+pub(crate) struct CommittedArmorWear {
+    pub(crate) frame:u32,
+    pub(crate) root:Entity,
+    pub(crate) tick:u32,
+    pub(crate) serial:u64,
+    pub(crate) palette:std::collections::BTreeMap<String,Mat4>,
+    pub(crate) layers: RenderLayers,
+    pub(crate) startup:bool,
+}
+#[derive(Resource)]
+pub(crate) struct CommittedFrameArticulation {
+    pub(crate) stamp:Use,
+    pub(crate) phase:Phase,
+    pub(crate) root:Entity,
+}
+
 struct Frame {
+    armor_wear:Option<CommittedArmorWear>,
+    articulated:Option<CommittedFrameArticulation>,
     mechanical:Option<crate::t45_wear::inner_skin::SourceDraw>,
     device:Vec<Entity>,
     body:Option<[Mesh;2]>,
@@ -562,8 +584,6 @@ struct Frame {
     face:Option<(Entity,SkinnedMesh)>,
     native:Option<Held>,
     exit_seed:Option<Held>,
-    #[cfg(feature="f4paport-source-qa")]
-    trace:Option<(Phase,Use,Entity,bool,bool)>,
 }
 #[derive(Default)]
 struct Check {
@@ -621,7 +641,7 @@ fn verified_frame(world:&World,check:&mut Check)->Option<Frame> {
     let carrier=physical.entity?;
     let mechanical=world.get::<GlobalTransform>(carrier)?;
     check.step=if world.get::<super::f4paport_head_ecs::CapturedFace>(root).is_some(){
-        "live-face-or-camera"
+        "invalid-live-face"
     }else{"missing-face-capture"};
     let face:ObservedFace=observer.current_face(world,root)?;
     check.trim=face.trim.len();
@@ -643,12 +663,22 @@ fn verified_frame(world:&World,check:&mut Check)->Option<Frame> {
     let hidden=hide.into_iter().map(match_bits).collect::<Option<Vec<_>>>()?;
     let mut shown=show.into_iter().map(match_bits).collect::<Option<Vec<_>>>()?;
     if hidden.iter().chain(&shown).any(|&e|world.get::<Visibility>(e).is_none()){return None;}
-    check.step="no-visible-stock-layer";
-    let layers=mount.stock.iter().find_map(|&e|{
-        let v=world.get::<Visibility>(e)?;
-        let layers=world.get::<RenderLayers>(e);
-        camera_draws(v,layers).then(||layers.cloned().unwrap_or_default())
-    })?;
+    // Eligibility is an ownership and pose proof, not a viewport test.
+    // No active camera, a shadow-only layer or the local mask must not break
+    // the private worn -> opening seed.
+    check.step="invalid-stock-owner";
+    if !actor.to_matrix().is_finite() || !mechanical.to_matrix().is_finite() ||
+        mount.stock.is_empty() || mount.stock.iter().any(|&e|{
+            world.get::<Visibility>(e).is_none() || world.get::<Mesh3d>(e).is_none() ||
+            world.get::<GlobalTransform>(e).is_none_or(|t|!t.to_matrix().is_finite()) ||
+            !belongs_to_courier(world,e,root)
+        }) {return None;}
+    let layers=super::Seen::layer(player.body.as_ref()?.third.seen.is_some_and(|s|s.body));
+    // Shared pre-skin pose for this owner only. Entry, close anchor and
+    // exit keep their exact source samples, as does a rejected action.
+    let pose=if phase.rider() && !just_closed {
+        super::f4paport_view::posed_pair(world,stamp,root,carrier).or(pose)
+    }else{pose};
     check.step="source-pose";
     let (body,face_target)=match phase {
         Phase::Worn=>{
@@ -665,7 +695,7 @@ fn verified_frame(world:&World,check:&mut Check)->Option<Frame> {
     if let Phase::Exit(at)=phase {
         if at<466. {
             let next=target?;
-            let prior=journal.exit_seed.filter(|x|x.clock.serial==stamp.serial)
+            let prior=journal.exit_seed.filter(|x|x.clock.serial==stamp.serial && x.clock.tick.checked_add(1)==Some(stamp.tick))
                 .or_else(||journal.last_native.filter(|x|rules::next_exit(x.clock,stamp,
                     x.carrier==carrier,x.appearance==face.identity)))?;
             if prior.clock.frame!=stamp.frame || prior.carrier!=carrier || prior.appearance!=face.identity {return None;}
@@ -726,17 +756,18 @@ fn verified_frame(world:&World,check:&mut Check)->Option<Frame> {
             check.wardrobe=Some("rejected: retained Raider");
         }
     }
-    #[cfg(feature="f4paport-source-qa")]
-    let trace=match phase{
-        Phase::Entry(f) if f>=252. =>Some((phase,stamp,root,skin.is_some(),false)),
-        Phase::Worn if just_closed || pose.is_some_and(|x|x.motion_clip==Some("armor_start")) =>
-            Some((phase,stamp,root,skin.is_some(),just_closed)),
-        Phase::Exit(f) if f<=466. =>Some((phase,stamp,root,skin.is_some(),false)),
-        _=>None
-    };
-    Some(Frame{mechanical:frame_draw,device,body,assets:mount.assets.clone(),hidden,shown,layers,targets,face:skin,native,exit_seed,
-        #[cfg(feature="f4paport-source-qa")]
-        trace})
+    let armor_wear=if matches!(phase,Phase::Worn) && frame_draw.is_some() {
+        pose.and_then(|p|{
+            let startup=crate::t45_wear::inner_skin::fitted_armor_startup_sample(p).is_some();
+            if just_closed&&!startup {return None;}
+            let palette=crate::t45_wear::inner_skin::fitted_armor_worn_palette(p)?;
+            Some(CommittedArmorWear {frame:stamp.frame,root:carrier,tick:stamp.tick,
+                serial:u64::from(stamp.serial),palette,layers:layers.clone(),startup})
+        })
+    } else {None};
+    let articulated=(!phase.rider()).then_some(CommittedFrameArticulation{stamp,phase,root:carrier});
+    Some(Frame{armor_wear,articulated,mechanical:frame_draw,device,body,assets:mount.assets.clone(),hidden,shown,layers,targets,face:skin,native,exit_seed,
+    })
 }
 
 // Opt in for a single clean QA. Observe only the committed draw, after all
@@ -771,7 +802,7 @@ fn trace_courier(world:&World,stamp:Use,phase:Phase,bound:bool)->Option<()> {
         for (part,&e) in mount.body.iter().enumerate() {
             if !visible(e){continue;}
             let mesh=meshes.get(&world.get::<Mesh3d>(e)?.0)?;
-            let Attr::Float32x3(v)=mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else{return None;};
+            let Attr::Float32x3(v)=mesh.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else{return None;};
             let m=rel(e)?;
             for i in [0,v.len()/4,v.len()/2,3*v.len()/4] {
                 markers.push((part,v.len(),i,m.transform_point3(Vec3::from(*v.get(i)?)).to_array()));
@@ -802,9 +833,9 @@ fn trace_courier(world:&World,stamp:Use,phase:Phase,bound:bool)->Option<()> {
             if !visible(e) {continue;}
             let Some(skin)=world.get::<SkinnedMesh>(e) else{continue;};
             let mesh=meshes.get(&world.get::<Mesh3d>(e)?.0)?;
-            let Attr::Float32x3(v)=mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else{continue;};
-            let Attr::Uint16x4(ii)=mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)? else{continue;};
-            let Attr::Float32x4(ww)=mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)? else{continue;};
+            let Ok(Attr::Float32x3(v))=mesh.try_attribute(Mesh::ATTRIBUTE_POSITION) else{continue;};
+            let Ok(Attr::Uint16x4(ii))=mesh.try_attribute(Mesh::ATTRIBUTE_JOINT_INDEX) else{continue;};
+            let Ok(Attr::Float32x4(ww))=mesh.try_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) else{continue;};
             let ib=binds.get(&skin.inverse_bindposes)?;
             for target in &selected {
                 let Some(p)=skin.joints.iter().position(|e|e==target) else{continue;};
@@ -827,7 +858,13 @@ fn trace_courier(world:&World,stamp:Use,phase:Phase,bound:bool)->Option<()> {
 }
 
 #[derive(Resource,Default)]
-pub(super) struct ResolvedFrame { stamp:Option<Use>, entity:Option<Entity> }
+pub(super) struct ResolvedFrame { pub(super) stamp:Option<Use>, pub(super) entity:Option<Entity> }
+impl Journal {
+    pub(super) fn seed(&self)->Option<Use> { self.last_native.or(self.exit_seed).map(|s|s.clock) }
+}
+pub(super) fn device(world:&World,root:Entity,draw:Entity)->bool{
+    world.get::<Mount>(root).is_some_and(|m|m.pipboy.contains(&draw))
+}
 pub(super) fn resolve_frame(mut out:ResMut<ResolvedFrame>,frame:Res<FrameCount>,
     uses:Res<crate::furniture::PlayerUse>,q:Query<(Entity,&crate::object_anims::GroupRig)>) {
     *out=ResolvedFrame::default();
@@ -837,31 +874,40 @@ pub(super) fn resolve_frame(mut out:ResMut<ResolvedFrame>,frame:Res<FrameCount>,
     if found.next().is_some(){return;}
     *out=ResolvedFrame{stamp:Some(stamp),entity:Some(e)};
 }
+fn belongs_to_courier(world: &World, mut entity: Entity, root: Entity) -> bool {
+    for _ in 0..128 {
+        if entity == root { return true; }
+        let Some(parent) = world.get::<ChildOf>(entity) else { return false; };
+        entity = parent.parent();
+    }
+    false
+}
+
 pub(super) fn pose(world:&mut World){
+    world.remove_resource::<CommittedArmorWear>(); // one exact commit, never stale
+    world.remove_resource::<CommittedFrameArticulation>();
     let mut check=Check::default();
     let frame=verified_frame(world,&mut check);
     world.resource_scope(|world,mut j:Mut<Journal>| {
-        let Some(frame)=frame else{
+        j.result=check.clock.map(|(stamp,phase,_)|(stamp,phase,check.step,frame.is_some()));
+        j.draw=None;
+        let Some(mut frame)=frame else{
             check.report(&mut j,false,0,0,false);
-            #[cfg(feature="f4paport-source-qa")]
-            if world.get_resource::<Observer>().is_some_and(|o|o.render_package().is_some()) {
-                let current=world.get_resource::<FrameCount>().map(|x|x.0);
-                let q=current.and_then(|t|world.get_resource::<crate::furniture::PlayerUse>()?.source_draw_clock(t));
-                if let Some((stamp,phase,edge,_))=q {
-                    let near=edge || matches!(phase,Phase::Entry(f) if f>=252.) || matches!(phase,Phase::Exit(f) if f<=466.);
-                    if near{
-                        let root=world.get_resource::<PlayerBody>().and_then(|p|p.body.as_ref()).map(|b|b.third.root);
-                        let mount=root.is_some_and(|r|world.get::<Mount>(r).is_some());
-                        let live_face=root.is_some_and(|r|world.get_resource::<Observer>().and_then(|o|o.current_face(world,r)).is_some());
-                        let frame_pin=world.get_resource::<ResolvedFrame>().is_some_and(|r|r.stamp==Some(stamp));
-                        warn!("F4PAPORTQA reject {:?} tick={} frame_ref={:08X} root={:?} mount={mount} live_face={live_face} frame_pin={frame_pin}",phase,stamp.tick,stamp.frame,root);
-                    }
-                }
-            }
             j.last_native=None;j.exit_seed=None;return;
         };
         // Exclusive system: prevalidation and the commit share one world,
         // before any render visibility propagation/extraction performs reads.
+        if let Some(m)=frame.mechanical.as_mut() {
+            let mut meshes=world.resource_mut::<Assets<Mesh>>();
+            let written=meshes.get_mut(&m.asset).is_some_and(|mut mesh|
+                mesh.try_insert_attribute(Mesh::ATTRIBUTE_POSITION,std::mem::take(&mut m.positions)).is_ok());
+            if !written {
+                check.step="native-mechanical-mesh-write";
+                j.result=check.clock.map(|(stamp,phase,_)|(stamp,phase,check.step,false));
+                check.report(&mut j,false,0,0,false);
+                j.last_native=None;j.exit_seed=None;return;
+            }
+        }
         let counts=(frame.hidden.len(),frame.shown.len(),frame.face.is_some());
         if let Some(pair)=frame.body {
             let mut meshes=world.resource_mut::<Assets<Mesh>>();
@@ -880,9 +926,7 @@ pub(super) fn pose(world:&mut World){
             j.world.push((e,old));
         }
         if let Some(m)=frame.mechanical {
-            world.resource_mut::<Assets<Mesh>>().get_mut(&m.asset)
-                .expect("checked source frame in exclusive transaction")
-                .insert_attribute(Mesh::ATTRIBUTE_POSITION,m.positions);
+            j.draw=Some((m.original,m.surface));
             for (e,v) in [(m.original,Visibility::Hidden),(m.surface,Visibility::Inherited)] {
                 let mut current=world.get_mut::<Visibility>(e).expect("checked source frame visibility");
                 let old=std::mem::replace(&mut *current,v);
@@ -898,36 +942,21 @@ pub(super) fn pose(world:&mut World){
             let mut now=world.get_mut::<Visibility>(e).expect("validated source draw");
             let old=std::mem::replace(&mut *now,Visibility::Inherited);
             j.vis.push((e,old));
-            *world.get_mut::<RenderLayers>(e).expect("validated source render layers")=frame.layers.clone();
+            let mut layers=world.get_mut::<RenderLayers>(e).expect("validated source render layers");
+            j.layers.push((e,std::mem::replace(&mut *layers,frame.layers.clone())));
+        }
+        if let Some(articulated)=frame.articulated {
+            world.insert_resource(articulated);
+        }
+        if let Some(wear)=frame.armor_wear {
+            // Published only after the same verified Worn base, wardrobe and
+            // face draw transaction. This contains poses, never meshes or visibility.
+            world.insert_resource(wear);
         }
         check.report(&mut j,true,counts.0,counts.1,counts.2);
         if let Some((stamp,phase,_))=check.clock {
             if trace_courier(world,stamp,phase,counts.2).is_none() {
                 warn!("F4PAPORT courier-readback unavailable tick={} phase={phase:?}",stamp.tick);
-            }
-        }
-        #[cfg(feature="f4paport-source-qa")]
-        if let Some((phase,stamp,root,bound_face,closed))=frame.trace {
-            info!("F4PAPORTQA commit {:?} tick={} serial={} frame_ref={:08X} root={:?} skin_bound={bound_face} raider_draws={} replaced_draws={} actual_face_groups=1",
-                phase,stamp.tick,stamp.serial,stamp.frame,root,if phase.rider(){counts.1.min(2)-usize::from(counts.1>2)}else{0},
-                if phase.rider(){j.vis.len().saturating_sub(2)}else{0});
-            let id=match phase {
-                Phase::Entry(f)=>if f>=252.75{1}else{0},
-                Phase::Worn=>if closed{2}else{3},
-                Phase::Exit(f)=>4+((f-460.).floor().clamp(0.,6.) as u8),
-            };
-            let profile=option_env!("NVF_F4PAPORT_QA_PROFILE")
-                .and_then(|p|fnv_install::EngineHome::user().filter(|h|h.root==std::path::Path::new(p) &&
-                    fnv_install::fo4_port::source_contract::activation::presenter_ready_for_qa(&h.root).is_some()).map(|h|h.root));
-            if j.captures.len()<24 && j.captures.insert((stamp.serial,id)) {
-                if let Some(root)=profile {
-                    use bevy::render::view::screenshot::{Screenshot,save_to_disk};
-                    let path=root.join("raider-captures").join(format!(
-                        "raider-qa-edge{serial:04}-mark{id:02}-tick{tick:08}.png",serial=stamp.serial,tick=stamp.tick));
-                    if path.parent().is_some_and(|p|p.is_dir()) && !path.exists(){
-                        world.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
-                    }
-                }
             }
         }
         j.last_native=frame.native;

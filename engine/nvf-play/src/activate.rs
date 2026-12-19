@@ -50,6 +50,13 @@ use std::collections::HashMap;
 
 pub struct ActivatePlugin;
 
+/// Gives the checked frame menu this tick's crosshair pick before E is dispatched.
+#[derive(SystemSet, Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FrameMenuStage {
+    Pick,
+    Act,
+}
+
 impl Plugin for ActivatePlugin {
     fn build(&self, app: &mut App) {
         crate::visual_root_cache::install(app);
@@ -58,7 +65,7 @@ impl Plugin for ActivatePlugin {
             .init_resource::<HudMessage>()
             .init_resource::<ActivateNext>()
             .insert_resource(AutoActivate::from_env())
-            .add_systems(Update, (shift_talks, find_target, crate::quick_loot::follow, activate).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)))
+            .add_systems(Update, (shift_talks, find_target.in_set(FrameMenuStage::Pick), crate::quick_loot::follow, activate.in_set(FrameMenuStage::Act)).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)))
             .add_systems(Update, sync_visuals.in_set(PlaySet::Sync));
     }
 }
@@ -827,6 +834,18 @@ pub(crate) type AidClocks<'w> = (Option<Res<'w, Time>>, Option<Res<'w, crate::pa
 /// the keys, the grab.
 type ActivateFrom<'w> = (Res<'w, Target>, Option<ResMut<'w, ActivateNext>>, (Option<Res<'w, crate::vats_mode::VatsMode>>, Option<Res<'w, crate::weapon_wheel::WeaponWheel>>), Option<ResMut<'w, crate::grab::GrabState>>, Option<ResMut<'w, touch::TouchActivation>>);
 
+fn claim_frame_menu(menu: Option<&mut crate::frame_menu::FrameMenu>, id: u32, picked: bool, hud: &mut HudMessage) -> bool {
+    use crate::frame_menu::Claim;
+    match menu.map_or(Claim::Other, |m| m.claim(id, picked)) {
+        Claim::Other => false,
+        Claim::Opened => true,
+        Claim::Unavailable => {
+            hud.show(tr("Power armor is not ready for interaction.").into());
+            true
+        }
+    }
+}
+
 /// Activate (E) activates the target; the outcome's effects go out as messages.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn activate(
@@ -850,7 +869,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>),
+    (mut mines, mut disarm_rolls, mut hold, mut used, mut frame_menu): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, Option<ResMut<crate::frame_menu::FrameMenu>>),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -880,7 +899,8 @@ pub(crate) fn activate(
     // The player's Hold to Activate tweak: on the kinds it names E must be held
     // [`HOLD_ACTIVATE`] before it acts [design: docs/design/tweaks.md].
     let kinds = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| HoldKinds::of(&rt.game.tweaks)).unwrap_or_default();
-    let needs_hold = target.0.as_ref().filter(|t| kinds.needs(&sim, t));
+    let needs_hold = target.0.as_ref().filter(|t| kinds.needs(&sim, t)
+        && !frame_menu.as_deref().is_some_and(|m| m.owns(t.form_id)));
     let mut pressed_now = input.just_pressed(crate::bindings::Control::Activate);
     if let Some(t) = needs_hold {
         let dt = hold_dt;
@@ -912,24 +932,38 @@ pub(crate) fn activate(
     // Use this frame's pick, not the target left over at the start of physics.
     // Do this before the edge-only early return so every held sample counts.
     let selected = queued.as_ref().or(touched.as_ref()).or(target.0.as_ref());
-    let free = selected.is_none() && !fired && !full && !crate::quick_loot::holds_input()
+    let clear = !fired && !full && !crate::quick_loot::holds_input()
         && !vats.as_deref().is_some_and(|v| v.holds_input())
         && !wheel.as_deref().is_some_and(|w| w.holds_input())
         && !locks.as_deref().is_some_and(|l| l.movement)
         && !screen.as_deref().is_some_and(|s| s.active())
         && !grab.as_deref().is_some_and(|g| g.tap.is_some() || g.held.is_some());
+    let free = selected.is_none() && clear;
+    let picked = target.0.as_ref().map(|t| t.form_id);
+    let pick_usable = target.0.as_ref().is_none_or(|t| t.through.is_none() && t.action == Action::Activate);
+    let confirmed = frame_menu.as_deref_mut()
+        .and_then(|m| m.take_enter(picked, clear && pick_usable && queued.is_none() && touched.is_none()
+            && seat.frame_input.owner().is_none()))
+        .and_then(|id| {
+            let (name, action) = describe(&sim, play.index, id)?;
+            (action == Action::Activate).then_some(Targeted { form_id: id, name, action, distance: 0.0,
+                source: Source::Bounds, crime: false, empty: false, through: None })
+        });
     if let Some(reference) = seat.frame_input.sample(
-        free, input.just_pressed(crate::bindings::Control::Activate),
+        free && confirmed.is_none(), input.just_pressed(crate::bindings::Control::Activate),
         input.pressed(crate::bindings::Control::Activate), hold_dt,
     ) {
-        sit.write(crate::furniture::UseFurniture { reference });
+        if !claim_frame_menu(frame_menu.as_deref_mut(), reference, false, &mut hud) {
+            sit.write(crate::furniture::UseFurniture { reference });
+        }
         return;
     }
+    let selected = confirmed.as_ref().or(selected);
     // A queued/touched reference can outlive the pick which produced it.
     if selected.is_some_and(|t| Some(t.form_id) == seat.frame_input.owner()) {
         return;
     }
-    if !pressed_now && !fired && queued.is_none() && touched.is_none() {
+    if !pressed_now && !fired && queued.is_none() && touched.is_none() && confirmed.is_none() {
         return;
     }
     // VATS mode has Activate for itself (it fires the marks, docs/design/vats-mode.md §11.5).
@@ -959,11 +993,25 @@ pub(crate) fn activate(
         seat.leave |= seat.hold.is_some() && !crate::tweaks::SEAT_KEEPS_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed);
         return;
     };
+    // This is only the direct player E route, after queue/touch/hold/modal arbitration.
+    // Enter from the frame menu has already been taken and revalidated above.
+    if confirmed.is_none() && queued.is_none() && touched.is_none() && pressed_now && clear
+        && t.through.is_none() && t.action == Action::Activate
+        && claim_frame_menu(frame_menu.as_deref_mut(), t.form_id, true, &mut hud)
+    {
+        return;
+    }
+    // A queued, touch or automatic request is not the menu's checked Enter.
+    // The engine-owned /3 spawned frames cannot fall through to the stock
+    // furniture script. Other refs and the legacy /2 route are unchanged.
+    if frame_menu.as_deref().is_some_and(|m|!m.permits_furniture_dispatch(t.form_id,confirmed.is_some())) {
+        return;
+    }
     // E pressed on something the player can hold: a tap activates it when E comes up,
     // a hold picks it up (`crate::grab`, docs/spec-notes/grab.md §2).
     // With a controller and Grab (Hold) on a binding of its own (`crate::bindings::SPLITS`),
     // Activate activates at once and that binding grabs [design: the split holds].
-    if queued.is_none() && touched.is_none() && !fired && !full && !input.bindings.split_moved(crate::bindings::Control::ActivateGrab) {
+    if confirmed.is_none() && queued.is_none() && touched.is_none() && !fired && !full && !input.bindings.split_moved(crate::bindings::Control::ActivateGrab) {
         if let Some(g) = grab.as_mut().filter(|g| g.holdable(t.form_id) && g.tap.is_none()) {
             let candidate = g.candidate.expect("holdable has a candidate");
             g.tap = Some(crate::grab::Tap { target: Some(t.clone()), candidate, held: 0.0 });

@@ -23,6 +23,10 @@ impl FrameInput {
     pub fn owner(&self) -> Option<u32> {
         self.owner
     }
+    /// Exact parked frame already proven by the furniture owner, not a nearest scan.
+    pub fn nearby(&self) -> Option<u32> {
+        self.nearby.filter(|_|self.owner.is_none())
+    }
 
     /// Keep the old near-parked-frame fallback, but only for an unclaimed press.
     pub fn parked(&mut self, nearby: Option<u32>) {
@@ -47,7 +51,7 @@ impl FrameInput {
     /// physics tick with the owner and ground state rechecked.
     pub fn sample(&mut self, free: bool, edge: bool, down: bool, dt: f32) -> Option<u32> {
         if self.owner.is_none() {
-            return self.nearby.filter(|_| free && edge);
+            return self.nearby().filter(|_| free && edge);
         }
         self.hold = match self.hold {
             _ if !self.enabled => Hold::Blocked,

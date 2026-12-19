@@ -142,6 +142,7 @@ use crate::{space, PlaySet, PlayState, PlayWorld};
 
 pub(crate) mod hit_effects;
 pub mod held_grenade_probe;
+pub mod worn_action;
 mod projectile_launch;
 mod projectile_launch_probe;
 #[cfg(test)]
@@ -167,8 +168,10 @@ const PLAYER: ActorId = u64::MAX;
 pub struct WeaponAnim {
     /// Set by the body: the weapon is drawn and in hand.
     pub ready: bool,
-    /// The worn T45 presentation exposes the built-in bare Fists only.
+    /// Default worn gate, including all unverified and unsupported selections.
     pub t45_bare_fists_only: bool,
+    /// Bounded animation admission. Never clears the default gate.
+    pub worn_action: worn_action::Dispatch,
     /// Set by combat: the weapon's attack and reload animation names (`AttackRight`,
     /// `ReloadL`), for the body's clip choice.
     pub attack: Option<String>,
@@ -2179,6 +2182,7 @@ impl Plugin for CombatPlugin {
             .init_resource::<crate::dismember::Dismemberment>()
             .add_message::<crate::dismember::Dismembered>()
             .add_systems(Startup, init_combat)
+            .add_systems(Update, expire_worn_travel.after(PlaySet::Physics).before(PlaySet::Activation))
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
@@ -2192,6 +2196,14 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, remote_hits.in_set(PlaySet::Activation).after(fly).before(crate::dismember::resolve).run_if(remote_hits_land).run_if(resource_exists::<Combat>))
             .add_systems(Update, (draw_marks, watch_hit_effects, leave_space_shots).run_if(resource_exists::<Combat>))
             .add_systems(Last, report);
+    }
+}
+
+// Keep action receipts process-local: ordinary save loads restart the game
+// (save::LoadRequest). In-process door travel expires before combat consumes.
+fn expire_worn_travel(mut travel: MessageReader<crate::Travel>, mut anim: ResMut<WeaponAnim>) {
+    if travel.read().count() != 0 {
+        anim.worn_action.invalidate();
     }
 }
 
@@ -2572,6 +2584,7 @@ fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut p
         c.flinch_end = Some(c.flinch_until);
         let broke = c.swings.swing.is_some();
         c.swings.reset();
+        anim.worn_action.invalidate();
         anim.swing = None;
         let why = if h.crippled {
             "crippled now"
@@ -3057,6 +3070,8 @@ fn equip_sync_step(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, ke
     }
     // A mod put on the weapon in hand (`crate::pipboy::item_mod`): its rounds stay in.
     let kept = (c.equipped == Some(equipped)).then(|| c.cycle.as_ref().map(|cy| cy.magazine)).flatten();
+    let attacks = anim.attacks;
+    anim.worn_action.selection_changed(c.weapon.map(|v| (v.0, c.mods)), equipped.is_none(), attacks);
     c.equipped = Some(equipped);
     c.mods = mods;
     let weapon = equipped.or(c.fists);
@@ -3962,10 +3977,15 @@ pub(crate) fn fire(
             cycle.phase = Phase::Ready;
         }
         c.swings.reset();
+        anim.worn_action.invalidate();
         anim.swing = None;
         c.flinch_until = 0.0;
     }
-    if c.melee || anim.t45_bare_fists_only {
+    if anim.t45_bare_fists_only {
+        let ready = anim.ready;
+        anim.worn_action.trace_heavy_combat(c.weapon.map(|v| v.0), c.mods, control.weapon_out, ready);
+    }
+    if c.melee || (anim.t45_bare_fists_only && !anim.worn_action.permits(c.weapon.map(|v| v.0), c.mods)) {
         c.vats_cone = None;
         return;
     }
@@ -4199,7 +4219,12 @@ pub(crate) fn fire(
                     }
                 }
                 if c.self_ammo && !god {
+                    let before = player_count(&sim, Some(id));
                     let _ = sim.world.remove_item(FormId::PLAYER_REF, id, 1);
+                    if anim.t45_bare_fists_only && before == 1 && player_count(&sim, Some(id)) == 0 {
+                        let attacks = anim.attacks;
+                        anim.worn_action.remember_last_release(id.0, c.mods, attacks);
+                    }
                 }
                 if c.self_ammo {
                     info!("combat: {} leaves the hand {:.2} s into the attack clip", w.edid.as_deref().unwrap_or("?"), cycle.timing.fire_delay);
@@ -4460,6 +4485,10 @@ pub(crate) fn fire(
             Event::ReloadRound => anim.reload_rounds += 1,
             Event::RoundLoaded => info!("combat: a round in, magazine {}", cycle.magazine),
             Event::ReloadClosing { stopped } => {
+                if anim.t45_bare_fists_only {
+                    let round = anim.reload_rounds;
+                    anim.worn_action.mark_closing_round(round);
+                }
                 info!("combat: closing{}", if stopped { " (the trigger was pulled)" } else { "" });
             }
             Event::Reloaded { taken } => {
@@ -4527,6 +4556,26 @@ fn apply_forced_player_jam(
     true
 }
 
+pub fn fitted_dt_trace() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_F4PAPORT_DT_TRACE").as_deref() == Ok("1"))
+}
+
+fn fitted_protection_dt(
+    p: &fnv_sim::world::FrameProtection, penalty: f32, zone: Option<Zone>,
+) -> f32 {
+    p.slots.iter().enumerate().filter_map(|(i, v)| {
+        let a = v.as_ref()?;
+        // Broken typed parts remain owned and visually fitted, but they do not protect.
+        // For positive condition, apply exactly the normal NVForever armour multiplier.
+        (a.condition_milli > 0 && match zone {
+            Some(Zone::Head) => i == 0,
+            Some(Zone::Body) => i != 0,
+            _ => true,
+        }).then(|| f32::from(a.dt) * condition::armor_mult_with(f32::from(a.condition_milli) / 1000.0, penalty))
+    }).sum()
+}
+
 /// The target's DT and DR from the armour it wears (its carried ARMO by the wearing rule).
 /// The simulation creates an actor's inventory on first touch (`World::inventory_mut`).
 /// Each piece protects by its condition (§17).
@@ -4546,10 +4595,19 @@ pub(crate) fn target_armor_for_zone(c: &Combat, mut script: Option<&mut ScriptSt
     // The player's tweak: how fast worn-down armour loses its DT and DR [design: docs/design/tweaks.md].
     let penalty = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(1.0, |rt| rt.game.tweaks.armor_condition_penalty as f32);
     let localized = zone.filter(|_| c.localized_dt_dr);
-    let worn = worn_armor(&c.forms, sim, target);
-    let armor_for = |pen: f32| match localized {
-        Some(z) => c.forms.armor_values_worn_in_zone_with(&worn, pen, z),
-        None => c.forms.armor_values_worn_with(&worn, pen),
+    let fitted = (target == FormId::PLAYER_REF).then(|| sim.world.frame_protection()).flatten();
+    let worn = if fitted.is_none() { worn_armor(&c.forms, sim, target) } else { Vec::new() };
+    let armor_for = |pen: f32| {
+        if let Some(p) = fitted {
+            // The typed shell substitutes for worn stock armor only while actually
+            // worn. Do not combine it with hidden vanilla armor or the bare frame.
+            (fitted_protection_dt(&p, pen, localized), 0.0)
+        } else {
+            match localized {
+                Some(z) => c.forms.armor_values_worn_in_zone_with(&worn, pen, z),
+                None => c.forms.armor_values_worn_with(&worn, pen),
+            }
+        }
     };
     let (dt, dr) = armor_for(penalty);
     // The player's tweaks: an NPC's armour keeps its whole DR or DT however worn [design: docs/design/tweaks.md].
@@ -4564,6 +4622,10 @@ pub(crate) fn target_armor_for_zone(c: &Combat, mut script: Option<&mut ScriptSt
     // nothing until a script changes them (abilities are not applied yet).
     let own_dt = actor_av(script.as_deref_mut(), sim, target, 76).unwrap_or(0.0);
     let own_dr = actor_av(script, sim, target, 18).unwrap_or(0.0);
+    if let Some(p) = fitted.filter(|_| fitted_dt_trace()) {
+        info!("F4PAPORT_DT evaluate epoch={} tick={} frame={:08X} serial={} revision={} zone={localized:?} fitted_dt={dt:.6} innate_dt={own_dt:.6} effective_dt={:.6} dr={:.6}",
+            p.epoch, p.tick, p.frame.0, p.serial, p.revision, dt + own_dt, dr + own_dr);
+    }
     (dt + own_dt, dr + own_dr)
 }
 
@@ -4653,6 +4715,9 @@ fn wear_armor(c: &Combat, sim: &mut SimState, stats: &mut CombatStats, target: F
     if target != FormId::PLAYER_REF || keeps_condition(target, god_mode()) {
         return;
     }
+    // No trusted per-instance wear receipt yet. Do not damage an unequipped shell's
+    // inventory or the ordinary body items that the typed frame replaced for this hit.
+    if sim.world.frame_protection().is_some() { return; }
     let worn: Vec<FormId> = worn_armor(&c.forms, sim, target).into_iter().map(|w| w.0).collect();
     let struck = c.forms.armor_struck(&worn, zone);
     if struck.is_empty() || damage <= 0.0 {
@@ -5192,7 +5257,15 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
     }
     with_world(rt, sim, |rt| hit_effects::apply(&mut rt.game, &mut stats.hit_effects, FormId::PLAYER_REF, effects, info.attacker));
     let limb_before = info.limb.and_then(|l| with_world(rt, sim, |rt| fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, l.condition).ok()));
+    let fitted = sim.world.frame_protection().filter(|_| fitted_dt_trace());
+    let hp_before = fitted.and_then(|_| with_world(rt, sim, |rt|
+        fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::HEALTH).ok()));
     let mut r = with_world(rt, sim, |rt| rt.game.hit(FormId::PLAYER_REF, dealt as f64, info));
+    if let Some((p, hp)) = fitted.zip(hp_before) {
+        info!("F4PAPORT_DT hit epoch={} tick={} frame={:08X} serial={} revision={} attacker={:?} weapon={:?} rules_output={dealt:.6} hp_before={hp:.6} hp_after={:.6} hp_delta={:.6} applied={:.6} immune={}",
+            p.epoch, p.tick, p.frame.0, p.serial, p.revision, info.attacker, info.weapon,
+            r.health, hp-r.health, r.dealt, r.immune);
+    }
     if let Some((before, (code, condition))) = limb_before.zip(r.limb).filter(|(before, (_, after))| before > after) {
         info!("combat: the player's {} takes {:.1}, condition {condition:.1}", limb_name(code), before - condition);
     }
@@ -5216,6 +5289,31 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
     Some(r)
 }
 
+// Melee owns the edge detector, hold, one-shot Strike and queue. A valid
+// camera miss may advance the admitted swing, never start a fresh one.
+// Mask only its cut-in opportunity for this call; restore the original key
+// immediately, so an already queued tap can chain on the first permitted tick.
+// If the entire window expires unseen, close the queue as for lost readiness.
+fn tick_admitted(swings: &mut Melee, mut input: MeleeInput<'_>, tuning: &CombatTuning,
+    provisional: SwingTiming, continuation: bool) -> Vec<MeleeEvent> {
+    if !continuation {
+        return swings.tick(input, tuning, provisional);
+    }
+    let Some(current) = swings.swing.as_mut() else { return Vec::new() };
+    let chain = current.timing.chain.take();
+    if current.t + input.dt >= current.timing.len {
+        // Local input copy only: suppress a new start, never the final Strike.
+        input.blocking = true;
+        input.instant_power = false;
+    }
+    let events = swings.tick(input, tuning, provisional);
+    if let Some(current) = swings.swing.as_mut() {
+        current.timing.chain = chain;
+    }
+    debug_assert!(!events.iter().any(|e| matches!(e, MeleeEvent::Started { .. })));
+    events
+}
+
 /// Melee and unarmed attacks (see the module notes).
 #[allow(clippy::too_many_arguments)]
 fn melee(
@@ -5234,7 +5332,7 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, f4pa_audio, mut f4pa_impact): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, Option<Res<F4paCombatAudio>>, Option<ResMut<Messages<F4paFistsImpact>>>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, tick, mut trace_held): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<bevy::diagnostic::FrameCount>>, Local<bool>),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
@@ -5242,7 +5340,25 @@ fn melee(
     // VATS mode's swing due now: one tap of Use (vats-mode.md §16.2).
     let vats_tap = vats.as_deref_mut().is_some_and(|v| v.take_swing());
     let Some(id) = c.weapon.filter(|_| c.melee) else { return };
-    if !anim.ready || (anim.t45_bare_fists_only && Some(id) != c.fists) {
+    use worn_action::MeleeGate;
+    let worn_item = anim.t45_bare_fists_only && Some(id) != c.fists;
+    let gate = anim.melee_gate((id.0, c.mods), worn_item, control.weapon_out,
+        worn_item && broken_in_hand(&sim, id), c.swings.swing.as_ref().map(|s| s.stem.as_str()));
+    let trace_input = control.trigger || vats_tap;
+    let trace = worn_action::tracing() && (trace_input || *trace_held || c.swings.swing.is_some());
+    *trace_held = trace_input;
+    let prior_attack = anim.attacks;
+    if trace {
+        anim.worn_action.trace_melee(format_args!(
+            "tick={:?} sim={:.6} dt={dt:.6} selection={:08X}:{} attack={prior_attack} ready={} drawn={} trigger={} vats={} block={} timed={:?} gate={gate:?} queue={:?}",
+            tick.as_ref().map(|f| f.0), time.elapsed_secs_f64(), id.0, c.mods, anim.ready,
+            control.weapon_out, control.trigger, vats_tap, control.aiming, anim.timed, c.swings));
+    }
+    if let MeleeGate::Closed(reason) = gate {
+        if trace {
+            anim.worn_action.trace_melee(format_args!("reset attack={prior_attack} reason={reason}"));
+        }
+        anim.worn_action.forget_melee();
         c.swings.reset();
         anim.swing = None;
         return;
@@ -5266,9 +5382,15 @@ fn melee(
         }
     }
     anim.attack_rate = speed;
-    if let Some(stem) = anim.timed.as_deref() {
-        let t = &anim.timing;
+    let source = match &gate {
+        MeleeGate::Continue(t) => anim.swing.as_deref().map(|stem| (stem, t)),
+        _ => anim.timed.as_deref().map(|stem| (stem, &anim.timing)),
+    };
+    if let Some((stem, t)) = source {
         c.swings.set_timing(stem, SwingTiming::of(t.attack_len, t.hit_time, t.next_attack, speed, 1.0));
+        if trace {
+            anim.worn_action.trace_melee(format_args!("timing attack={prior_attack} stem={stem} speed={speed} live={:?}", c.swings.swing));
+        }
     }
     let fallback = Timing::of(&w, &ClipTiming::default(), &c.tuning).interval;
     let first = fnv_actor::player_clips::attack_stem(anim.attack.as_deref());
@@ -5282,7 +5404,11 @@ fn melee(
     let instant_power = blocking && tweaks.as_ref().is_some_and(|t| t.power_attack_if_blocking);
     let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power };
     let mut strike = None;
-    for e in c.swings.tick(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback)) {
+    for e in tick_admitted(&mut c.swings, input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback),
+        matches!(gate, MeleeGate::Continue(_))) {
+        if trace {
+            anim.worn_action.trace_melee(format_args!("event={e:?} prior_attack={prior_attack}"));
+        }
         match e {
             MeleeEvent::Started { stem, power, chained } => {
                 // The unarmed special moves (perk-entry-points.md §11) are chosen as the
@@ -5344,9 +5470,16 @@ fn melee(
                 info!("combat: {} swing {stem}{}", w.edid.as_deref().unwrap_or("?"), if chained { " (chained)" } else { "" });
                 anim.swing = Some(stem);
                 anim.attacks += 1;
+                if worn_item {
+                    let attacks = anim.attacks;
+                    anim.worn_action.remember_melee(attacks);
+                }
+                if trace {
+                    anim.worn_action.trace_melee(format_args!("started attack={} stem={:?} speed={speed}", anim.attacks, anim.swing));
+                }
             }
             MeleeEvent::Strike { power } => strike = Some(power),
-            MeleeEvent::Ended => {}
+            MeleeEvent::Ended => anim.worn_action.forget_melee(),
         }
     }
     if let Some(power) = strike {
@@ -5414,6 +5547,10 @@ fn melee(
                 hits
             }
         };
+        if trace {
+            anim.worn_action.trace_melee(format_args!("outcome attack={prior_attack} actors={} world={} miss={}",
+                hits.len(), struck_world.is_some(), hits.is_empty() && struck_world.is_none()));
+        }
         // A blow that lands wears the weapon, once however many it strikes (§17); the
         // blow itself is dealt at the condition the weapon had.
         let weapon_condition = item_condition(&sim, FormId::PLAYER_REF, id);
@@ -5422,6 +5559,9 @@ fn melee(
         if let Some(audio) = f4pa_impact.as_deref_mut().filter(|_| paired_impact) {
             for (actor, hit) in hits.iter().map(|(a,h)| (Some(*a),h)).chain(struck_world.iter().map(|h| (None,h))) {
                 if hit.part != Some(WEAPON_PART) {
+                    if std::env::var("F4PAPORT_QA_SOUND_TRACE").is_ok_and(|v| v == "1") {
+                        info!("F4PAPORT_CONTACT,{},{}", anim.attacks, if actor.is_some() { "actor" } else { "solid" });
+                    }
                     audio.write(F4paFistsImpact { flesh: actor.is_some() });
                 }
             }
@@ -5438,6 +5578,11 @@ fn melee(
                 let (impact, material) = impact_for(s, script.as_deref(), &sim, id, actor, h.material);
                 match impact {
                     Some(impact) => {
+                        if trace {
+                            let sound_ids = s.forms.impacts.get(&impact).map(|i| (i.sound_1, i.sound_2));
+                            anim.worn_action.trace_melee(format_args!("impact attack={prior_attack} dispatch={} id={impact} stock_slots={sound_ids:?}",
+                                if paired_impact { "paired-fx-no-stock-audio" } else { "show_impact" }));
+                        }
                         stats.melee_impacts += 1;
                         debug!("combat: melee impact {impact} ({material}) at ({:.0}, {:.0}, {:.0})", h.point[0], h.point[1], h.point[2]);
                         let mut fx = ImpactFx { impact, shooter: FormId::PLAYER_REF, point: h.point, normal: h.normal, dir, actor: actor.map(|a| a as u32), no_spray: false, no_decal: false, splatter: false };
@@ -5499,6 +5644,9 @@ fn melee(
                     info!("combat: {target} blocks the player's blow: {:.1} of {before:.1} stopped", before - d.dealt);
                     c.blocked_blows.push(BlockedBlow { attacker: FormId::PLAYER_REF, blocker: target, damage: before, dealt: d.dealt });
                     if let Some(b) = block_sound(c, &sim, sfx.as_deref(), target) {
+                        if trace {
+                            anim.worn_action.trace_melee(format_args!("block-sound attack={prior_attack} id={:?}", b.sound));
+                        }
                         sounds.write(b);
                     }
                 }
@@ -5765,7 +5913,7 @@ fn actor_attacks(
     // The player blocks with Block held and fists or a melee weapon drawn (combat.md §5.4);
     // NPC blows from its front are then blocked as an NPC's are (combat-ai.md §14.3).
     let player_guard = (c.melee && control.as_deref().is_some_and(|k| k.aiming)
-        && anim.as_deref().is_some_and(|a| a.ready && (!a.t45_bare_fists_only || c.weapon == c.fists))).then(|| player.as_deref().map(|p| p.look_dir())).flatten().map(|d| [d[0], d[1]]);
+        && anim.as_deref().is_some_and(|a| a.ready && (!a.t45_bare_fists_only || c.weapon == c.fists || a.worn_action.permits(c.weapon.map(|v| v.0), c.mods)))).then(|| player.as_deref().map(|p| p.look_dir())).flatten().map(|d| [d[0], d[1]]);
     let script_shots = std::mem::take(&mut c.script_shots);
     for (s, scripted) in shots.read().map(|s| (s, false)).chain(script_shots.iter().map(|s| (s, true))) {
         if let Some(probe) = launch_probe.as_deref_mut() { probe.request(s, scripted); }
@@ -7232,6 +7380,10 @@ impl Combat {
     /// The condition of the player's armour on the body, 0 to 1 (the lowest of the pieces a
     /// body hit wears), for the Armor Condition tweak's row; `None` with none worn there.
     pub fn hud_armor(&self, sim: &mut SimState) -> Option<f32> {
+        if let Some(protection) = sim.world.frame_protection() {
+            return protection.slots[1..].iter().flatten()
+                .map(|p| f32::from(p.condition_milli) / 1000.0).min_by(f32::total_cmp);
+        }
         let worn: Vec<FormId> = worn_armor(&self.forms, sim, FormId::PLAYER_REF).into_iter().map(|w| w.0).collect();
         self.forms.armor_struck(&worn, fnv_combat::condition::Zone::Body).into_iter().map(|id| item_condition(sim, FormId::PLAYER_REF, id)).min_by(f32::total_cmp)
     }
@@ -9145,6 +9297,74 @@ mod tests {
             assert_eq!(target_armor_for_zone(&combat, Some(&mut script), &mut sim, FormId::PLAYER_REF, Some(Zone::Head)), (7.0, 15.0));
             assert_eq!(target_armor_for_zone(&combat, Some(&mut script), &mut sim, FormId::PLAYER_REF, Some(Zone::Body)), (17.0, 25.0));
             assert_eq!(target_armor(&combat, Some(&mut script), &mut sim, FormId::PLAYER_REF), (21.0, 30.0));
+        }
+
+        #[test]
+        fn fitted_frame_dt_replaces_stock_keeps_native_floor_and_rejects_stale_state() {
+            use fnv_sim::world::{FrameProtection, FrameProtectionPart};
+            let frame = FormId(0x1400_0800);
+            let shelled = FormId(0x1400_0801);
+            let armor = FormId(0x9002);
+            let mut shell = crate::sim::test_world::item_base(shelled.0);
+            shell.sig = *b"FURN";
+            let mut ordinary = crate::sim::test_world::item_base(armor.0);
+            ordinary.sig = *b"ARMO";
+            let BaseData::Item(item) = &mut ordinary.data else { panic!("fixture item"); };
+            item.kind = ItemKind::Armor;
+            item.slots = Some(ArmorStats::UPPER_BODY);
+            item.armor_dt = Some(14.0);
+            item.health = Some(100);
+            let mut sim = crate::sim::test_world::sim(vec![shell, ordinary],
+                vec![crate::sim::test_world::placed(frame.0, shelled.0)]);
+            sim.world.add_item(FormId::PLAYER_REF, armor, 1).unwrap();
+            sim.world.equip(FormId::PLAYER_REF, armor).unwrap();
+            let mut forms = CombatForms::default();
+            forms.armor.insert(armor, ArmorStats { health: 100, dt: 14.0, dr_raw: 1500,
+                slots: ArmorStats::UPPER_BODY, ..Default::default() });
+            let mut combat = make_combat_with(forms);
+            let player = FormId::PLAYER_REF;
+            assert_eq!(target_armor(&combat, None, &mut sim, player), (14.0, 15.0));
+            let mut p = FrameProtection {frame, base: shelled, epoch:sim.world.created_epoch(),
+                serial:2, tick:22, revision:0, slots:[None;6]};
+            for (i, dt) in [5, 10, 3, 3, 3, 3].into_iter().enumerate() {
+                p.slots[i]=Some(FrameProtectionPart {instance:i as u64+1, dt, condition_milli:1000});
+            }
+            sim.world.publish_frame_protection(Some(p)); // no ownership => no benefit
+            assert!(sim.world.frame_protection().is_none());
+            sim.world.replace_frame_inventory(Some("authenticated by host fixture".into()));
+            sim.world.publish_frame_protection(Some(p));
+            assert_eq!(target_armor(&combat, None, &mut sim, player), (27.0, 0.0));
+            assert_eq!(target_armor(&combat, None, &mut sim, frame), (0.0, 0.0));
+            let dk = |d, dt| damage::blast_hit(&Rules::default(), &CombatTuning::default(), d, dt, 0., &NoPerks, &NoPerks).dealt;
+            assert!((dk(20., 27.) - 4.).abs() < 1e-6);
+            assert!((dk(50., 27.) - 23.).abs() < 1e-6);
+            assert!((dk(50., 24.) - 26.).abs() < 1e-6);
+            p.slots[2] = None;
+            sim.world.publish_frame_protection(Some(p));
+            assert_eq!(target_armor(&combat, None, &mut sim, player), (24.0, 0.0));
+            p.slots[0] = None;
+            sim.world.publish_frame_protection(Some(p));
+            assert_eq!(target_armor(&combat, None, &mut sim, player), (19.0, 0.0));
+            p.slots[0] = Some(FrameProtectionPart {instance:89, dt:10, condition_milli:1000});
+            sim.world.publish_frame_protection(Some(p));
+            assert_eq!(target_armor(&combat, None, &mut sim, player), (29.0, 0.0));
+            p.slots[1].as_mut().unwrap().condition_milli = 250;
+            p.slots[3].as_mut().unwrap().condition_milli = 0;
+            sim.world.publish_frame_protection(Some(p));
+            assert!((fitted_protection_dt(&p, 1., None) - 23.5).abs() < 1e-6);
+            combat.localized_dt_dr = true;
+            assert_eq!(target_armor_for_zone(&combat, None, &mut sim, player,Some(Zone::Head)), (10.0, 0.0));
+            let mut stale = p;
+            stale.epoch ^= 1;
+            sim.world.publish_frame_protection(Some(stale));
+            assert_eq!(target_armor(&combat, None, &mut sim, player), (14.0, 15.0));
+            sim.world.publish_frame_protection(Some(p));
+            sim.world.replace_frame_inventory(Some("new verified exchange or load".into()));
+            assert!(sim.world.frame_protection().is_none());
+            assert_eq!(target_armor(&combat, None, &mut sim, player), (14.0, 15.0));
+            let original = sim.world.snapshot();
+            let restored = fnv_sim::World::restore(sim.forms, sim.refs, &original).unwrap();
+            assert!(restored.frame_protection().is_none() && restored.frame_inventory().is_none());
         }
 
         #[test]

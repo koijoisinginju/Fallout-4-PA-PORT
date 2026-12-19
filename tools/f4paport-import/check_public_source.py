@@ -12,6 +12,8 @@ REQUIRED = {
     "tools/f4paport-import/build_windows.py",
     "tools/f4paport-import/source_only/prepare_source_only.py",
     "tools/f4paport-import/source_only/source-roster.json",
+    "tools/f4paport-import/worn_catalog.py",
+    "tools/f4paport-import/worn_catalog_recipe.tsv",
 }
 FORBIDDEN = frozenset("""
  .esm .esp .esl .bsa .ba2 .nif .kf .hkx .sdp .spt .egm .egt .lip .tri .dds .xwm
@@ -27,6 +29,11 @@ PRIVATE_DIRS = frozenset("""
 RECEIPTS = frozenset("""
  f4paport-source-manifest-v1.txt f4paport-prepare.json f4paport-incomplete.json
  f4paport-source-selection-v1.txt f4paport-source-last-request-v1.txt
+ worn-catalog-v1.tsv worn-exterior-guide-v1.tsv worn-guides-v1.json native-worn-catalog.tsv
+""".split())
+EMBEDDED_NATIVE_TABLES = frozenset("""
+ engine/nvf-play/src/combat/catalog.tsv
+ engine/nvforever/src/player_body/f4paport_clip_keys.rs
 """.split())
 # Original application icons/art and unchanged vendored examples; no screenshots
 # from this port, including images renamed to otherwise allowed extensions.
@@ -53,7 +60,8 @@ def classify(names):
         if lower in seen:
             bad.append(f"case collision: {name}")
         seen.add(lower)
-        if (p.suffix.lower() in FORBIDDEN or re.search(r"\.blend[0-9]*$", lower)
+        if (lower in EMBEDDED_NATIVE_TABLES
+                or p.suffix.lower() in FORBIDDEN or re.search(r"\.blend[0-9]*$", lower)
                 or any(q in PRIVATE_DIRS or q.startswith(("qa-source-f4paport-", "inhibited-runtime-",
                                                            "inhibited-install-check-")) for q in parts)
                 or parts[-1] in RECEIPTS or parts[-1].endswith(".qa.json")
@@ -68,7 +76,7 @@ def classify(names):
 def signature_denied(name, head):
     if head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
         return name not in APP_IMAGES
-    return head.startswith((b"BLENDER", b"BTDX", b"BSA\0", b"TES4", b"DDS ",
+    return head.startswith((b"WORN_V1\t", b"F4PAPORT-WORN-EXTERIOR/1", b"BLENDER", b"BTDX", b"BSA\0", b"TES4", b"DDS ",
                             b"Gamebryo File Format", b"NetImmerse File Format",
                             b"F4PBSR1\0", b"F4PHSR1\0", b"MZ", b"\x7fELF"))
 

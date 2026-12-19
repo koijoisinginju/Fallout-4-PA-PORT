@@ -1,13 +1,21 @@
 //! Canonical source-runtime/2 structural writer. This can only publish into
 //! a caller-owned disposable scratch job, never a profile or active VFS layer.
-use super::{bytes_head_ok,digest,failure,inspect_stage,regular,roster,source_core_header,Selection,BODY,CONTRACT,CORE,HEAD,RUNTIME_SCHEMA,STARTUP};
+use super::{Manifest,ARMOR_ROLE,ARMOR_WORN_LOCAL,ARMOR_PARK_BIND,ARMOR_WORN_CATALOG,ARMOR_WORN_EXTERIOR,bytes_head_ok,digest,failure,inspect_stage,regular,roster,source_core_header,Selection,BODY,CONTRACT,CORE,HEAD,RUNTIME_SCHEMA,STARTUP};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read,Write},path::{Path,PathBuf}};
 
 const STOCK_HEAD:&str="b48c4ad89a78ec4819983e80d833c13f4ffe9ded3a2b13887ee371b385a05d97";
 pub const SEED:&str="runtime-source-seed";
 const LIMIT:u64=128<<20;
 const TOTAL:u64=650<<20;
-pub struct PrivateCheck { pub directory:PathBuf, pub manifest_sha:String, pub roles:usize }
+pub struct PrivateCheck {
+    pub directory:PathBuf,
+    pub manifest_sha:String,
+    pub roles:usize,
+    production_armor:bool,
+}
+impl PrivateCheck {
+    pub(super) fn production_armor(&self) -> bool { self.production_armor }
+}
 fn roles()->BTreeSet<String>{
     let mut r=roster();r.extend([HEAD.to_owned(),STARTUP.to_owned()]);r
 }
@@ -168,7 +176,51 @@ pub fn make_private(job:&Path,fnv:&Path,fo4:&Path,nonce:&str,check_current:impl 
     // No profile pointer is created. Even if a process exits during preparation,
     // the unfinished sibling stays private and name-ineligible.
     fs::rename(&pending,&final_path).map_err(|_|failure("cannot promote isolated source check"))?;
-    Ok(PrivateCheck{directory:final_path,manifest_sha:dig,roles:entries.len()})
+    Ok(PrivateCheck{directory:final_path,manifest_sha:dig,roles:entries.len(),production_armor:false})
+}
+
+/// Isolated armor candidate only. Compare to this same job's actual verified
+/// stock core; never use a selected profile, old package, or diagnostic receipt.
+pub fn make_private_armor(job:&Path,fnv:&Path,fo4:&Path,nonce:&str,stock:&PrivateCheck,
+    check_current:impl Fn()->bool,
+    hash:impl Fn(&Path)->Result<String,String>, sha:impl Fn(&[u8])->String)->Result<PrivateCheck,String> {
+    if !check_current() || !digest(nonce,32) || stock.production_armor
+        || !job.file_name().and_then(|n|n.to_str())
+            .is_some_and(|n|n.starts_with("qa-source-f4paport-")&&n.ends_with(".pending")) {
+        return Err(failure("production armor requires the current ordinary Prepare job"));
+    }
+    let root=job.canonicalize().map_err(|_|failure("source job disappeared"))?;
+    if !regular(job)?.is_dir() || stock.directory!=job.join(format!("inhibited-runtime-{nonce}")) {
+        return Err(failure("not this job's verified stock core"));
+    }
+    let pending=job.join(format!("armor-wire-{nonce}.pending"));
+    let final_path=job.join(format!("inhibited-armor-runtime-{nonce}"));
+    for p in [&stock.directory,&pending] {
+        if !regular(p)?.is_dir() { return Err(failure("missing private armor producer output")); }
+        check_under(&root,p)?;
+    }
+    let stock_select=Selection{nonce:nonce.into(),manifest:stock.manifest_sha.clone()};
+    inspect_stage(&stock.directory,&stock_select,fnv,fo4,&hash,&sha)?;
+    let b=super::read_small(&stock.directory.join(CONTRACT),128<<10)?;
+    let old=Manifest::parse(&b,&stock_select)?;
+    let b=super::read_small(&pending.join(CONTRACT),128<<10)?;
+    let d=sha(&b);
+    let select=Selection{nonce:nonce.into(),manifest:d.clone()};
+    let armor=Manifest::parse(&b,&select)?;
+    if ![ARMOR_ROLE,ARMOR_WORN_LOCAL,ARMOR_PARK_BIND,ARMOR_WORN_CATALOG,ARMOR_WORN_EXTERIOR].iter().all(|r|armor.files.contains_key(*r))
+        || old.files.contains_key(ARMOR_ROLE)
+        || old.files.len()!=stock.roles
+        || old.fnv!=armor.fnv || old.fo4!=armor.fo4 || old.stock_head!=armor.stock_head
+        || old.files.iter().any(|(role,was)| role!="F4PAPORT.esp" &&
+            !armor.files.get(role).is_some_and(|now|now.n==was.n&&now.sha==was.sha)) {
+        return Err(failure("armor candidate does not extend the same stock roles"));
+    }
+    inspect_stage(&pending,&select,fnv,fo4,&hash,&sha)?;
+    if !check_current() || fs::symlink_metadata(&final_path).is_ok() {
+        return Err(failure("source armor job changed or already promoted"));
+    }
+    fs::rename(&pending,&final_path).map_err(|_|failure("could not promote checked private armor wire"))?;
+    Ok(PrivateCheck{directory:final_path,manifest_sha:d,roles:armor.files.len(),production_armor:true})
 }
 
 /// Dry install using the actual shared request selector and consumer. The only

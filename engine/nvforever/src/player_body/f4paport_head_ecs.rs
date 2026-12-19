@@ -250,8 +250,8 @@ impl Observer {
             if world.get::<Mesh3d>(*e)?.0.id()!=mesh.id() ||
                 world.get::<MeshMaterial3d<NifMaterial>>(*e)?.0.id()!=mat.id() ||
                 m.base.base_color_texture.as_ref()?.id()!=tex.id() ||
-                !camera_draws(world.get::<Visibility>(*e)?,world.get::<RenderLayers>(*e)) ||
-                world.get::<GlobalTransform>(*e).is_none(){return None;}
+                world.get::<Visibility>(*e).is_none() ||
+                !world.get::<GlobalTransform>(*e)?.to_matrix().is_finite(){return None;}
             if i==0 && m.extension.facegen_offset.as_ref()?.id()!=g.tint.id(){return None;}
             if i!=0 && (world.get::<ChildOf>(*e)?.parent()!=g.head ||
                 world.get::<SkinnedMesh>(*e).is_some() ||
@@ -259,7 +259,8 @@ impl Observer {
             let mut q=*e;
             let mut found=false;
             for _ in 0..64 {
-                if world.get::<Visibility>(q).is_some_and(|v|*v==Visibility::Hidden){return None;}
+                // This verifies ownership, not which camera can see the face.
+                // The caller still rejects a hidden actor root.
                 if q==root{found=true;break;}
                 q=world.get::<ChildOf>(q)?.parent();
             }
@@ -272,9 +273,9 @@ impl Observer {
                 || world.get::<Mesh3d>(*e)?.0.id()!=mesh.id()
                 || world.get::<MeshMaterial3d<NifMaterial>>(*e)?.0.id()!=mat.id()
                 || material.get(mat)?.base.base_color_texture.as_ref()?.id()!=tex.id()
-                || !camera_draws(world.get::<Visibility>(*e)?,world.get::<RenderLayers>(*e))
+                || world.get::<Visibility>(*e).is_none()
                 || !close_matrix(world.get::<Transform>(*e)?.to_matrix(),t.local,0.00002)
-                || world.get::<GlobalTransform>(*e).is_none(){return None;}
+                || !world.get::<GlobalTransform>(*e)?.to_matrix().is_finite(){return None;}
             trim.push((*e,t.local));
         }
         Some(ObservedFace{trim,draws:g.draw.each_ref().map(|x|x.0),identity:g.appearance,
@@ -388,13 +389,15 @@ impl Observer {
             let mesh=u.meshes.get(i)?.as_ref()?;
             let live=models.meshes.get(mesh)?;
             let VertexAttributeValues::Float32x3(stock)=s.cpu.attribute(Mesh::ATTRIBUTE_POSITION)? else{return None;};
-            let VertexAttributeValues::Float32x3(points)=live.attribute(Mesh::ATTRIBUTE_POSITION)? else{return None;};
+            let VertexAttributeValues::Float32x3(points)=live.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else{return None;};
             let mut expected=stock.clone();
             egm.apply(&mut expected,&fg.fggs,&fg.fgga);
             if points!=&expected || points.iter().flatten().any(|x|!x.is_finite())
-                || live.indices()!=s.cpu.indices() || live.attribute(Mesh::ATTRIBUTE_UV_0)!=s.cpu.attribute(Mesh::ATTRIBUTE_UV_0)
-                || [Mesh::ATTRIBUTE_JOINT_INDEX,Mesh::ATTRIBUTE_JOINT_WEIGHT].into_iter().any(|a|live.attribute(a)!=s.cpu.attribute(a))
+                || live.try_indices_option().ok()?!=s.cpu.try_indices_option().ok()? || live.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok()?!=s.cpu.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok()?
                 {return None;}
+            for a in [Mesh::ATTRIBUTE_JOINT_INDEX,Mesh::ATTRIBUTE_JOINT_WEIGHT] {
+                if live.try_attribute_option(a.clone()).ok()?!=s.cpu.try_attribute_option(a).ok()? {return None;}
+            }
             let x=nvf_assets::actor::rebased_rigid_frame(skel,head,&u.part,basis)*s.transform;
             let local=Transform::from_matrix(Mat4::from(x)).to_matrix();
             if !local.is_finite() || local.determinant()<=1e-8{return None;}
@@ -495,17 +498,17 @@ impl Observer {
             first.set("stock-positions");
             let VertexAttributeValues::Float32x3(stock)=s.cpu.attribute(Mesh::ATTRIBUTE_POSITION)? else{return None;};
             first.set("live-positions");
-            let VertexAttributeValues::Float32x3(points)=live.attribute(Mesh::ATTRIBUTE_POSITION)? else{return None;};
+            let VertexAttributeValues::Float32x3(points)=live.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else{return None;};
             let mut want=stock.clone();
             g.apply(&mut want,&shape.fggs,&shape.fgga);
             first.set("position-mismatch");
             if points!=&want || points.iter().flatten().any(|x| !x.is_finite()) {return None;}
             first.set("index-mismatch");
-            if live.indices()!=s.cpu.indices() {return None;}
+            if live.try_indices_option().ok()?!=s.cpu.try_indices_option().ok()? {return None;}
             for (attribute,guard) in [(Mesh::ATTRIBUTE_UV_0,"uv-mismatch"),
                     (Mesh::ATTRIBUTE_JOINT_INDEX,"joint-index-mismatch"),(Mesh::ATTRIBUTE_JOINT_WEIGHT,"weight-mismatch")] {
                 first.set(guard);
-                if live.attribute(attribute)!=s.cpu.attribute(attribute) {return None;}
+                if live.try_attribute_option(attribute.clone()).ok()?!=s.cpu.try_attribute_option(attribute).ok()? {return None;}
             }
             let material=u.materials.get(i).unwrap_or(&s.material).clone();
             first.set("material-or-base-texture");

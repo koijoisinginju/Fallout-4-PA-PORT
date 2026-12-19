@@ -6,6 +6,15 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 IMPORTERS = (
+    "armor_assets.py",
+    "armor_convert.py",
+    "armor_neutral_fx.py",
+    "armor_park_bind.py",
+    "armor_prepare.py",
+    "armor_roster.py",
+    "armor_slots.py",
+    "armor_supplements.py",
+    "armor_wire.py",
     "armor_donors.py",
     "armor_inner_skin.py",
     "armor_materials.py",
@@ -30,6 +39,11 @@ IMPORTERS = (
     "transition_motion.py",
     "transition_rig.py",
     "verify_donors.py",
+    "worn_catalog.py",
+    "worn_catalog_recipe.tsv",
+    "worn_exterior.py",
+    "worn_exterior_native.py",
+    "worn_exterior_recipes.py",
     "worn_air_pass.py",
     "worn_boot_fit.py",
     "worn_chain_v70.py",

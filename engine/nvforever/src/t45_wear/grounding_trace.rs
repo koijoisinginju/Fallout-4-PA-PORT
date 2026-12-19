@@ -85,7 +85,7 @@ pub(crate) fn trace(
             if candidates.next().is_none() {
                 if let Some(VertexAttributeValues::Float32x3(pts)) = meshes
                     .get(&mesh.0)
-                    .and_then(|m| m.attribute(Mesh::ATTRIBUTE_POSITION))
+                    .and_then(|m| m.try_attribute(Mesh::ATTRIBUTE_POSITION).ok())
                 {
                     for &v in pts {
                         let p = space::to_game(xf.transform_point(Vec3::from_array(v)));

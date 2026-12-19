@@ -35,6 +35,13 @@ GAIT = {
 DIRECTIONS = ("backward", "left", "right", "forwardleft", "forwardright", "backwardleft", "backwardright")
 # Paths relative to the PowerArmor animation directory, not to MT.
 DIRECTIONAL = {
+    # Keep the 14-clip calibration bank independent. These belong only to
+    # the expanded paired playhead generated from installed native inputs.
+    "crouch_run": "mt/sneak/sneakrunforward",
+    **{f"crouch_run_{d}": f"mt/sneak/sneakrun{d}" for d in DIRECTIONS},
+    **{key + "_" + speed: "mt/jump" + speed + suffix
+       for speed in ("walk", "run")
+       for key, suffix in (("jump", ""), ("fall", "fall"), ("land", "land"))},
     **{f"armor_walk_{d}": f"h2h/walk{d}relaxed" for d in DIRECTIONS},
     **{f"crouch_walk_{d}": f"mt/sneak/sneakwalk{d}" for d in DIRECTIONS},
     **{f"armor_turn_{side}{angle}": f"mt/turninplace{side}{angle}"

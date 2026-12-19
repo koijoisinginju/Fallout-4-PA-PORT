@@ -245,7 +245,7 @@ impl Plugin for MenuPlugin {
                     publish_menu_picks,
                     publish_jip_menus,
                     (quantity_keys, menu_keys, menu_mouse, quantity_mouse, apply_input).chain().run_if(menu_open),
-                    draw,
+                    (draw, look::draw_exchange).chain(),
                 )
                     .chain()
                     .in_set(PlaySet::Ui)

@@ -250,6 +250,10 @@ pub struct RefState {
     /// plugin placement are deliberately NOT removable by the frame command.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub f4pa_spawned: bool,
+    /// Independent save witness for a /3 typed owner. Legacy tagged frames
+    /// lack this marker and must never silently gain a ledger entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub f4pa_typed_owner: bool,
 }
 
 impl RefState {
@@ -624,9 +628,33 @@ impl ChangedCellIndex {
     }
 }
 
+/// A private engine projection of one real installed instance, never a stock item stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameProtectionPart {
+    pub instance: u64,
+    pub dt: u8,
+    pub condition_milli: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameProtection {
+    pub frame: FormId,
+    pub base: FormId,
+    pub epoch: u64,
+    pub tick: u32,
+    pub serial: u32,
+    pub revision: u64,
+    /// Head, torso, left/right arm, left/right leg. Empty is genuinely empty.
+    pub slots: [Option<FrameProtectionPart>; 6],
+}
+
 pub struct World<'a> {
     pub forms: &'a FormStore,
     pub placed: &'a RefTable,
+    // Engine-owned, versioned body lane: not a stock inventory or a Sim
+    // Snapshot field. Only the atomic save/load bridge reads or supplies it.
+    frame_inventory: Option<String>,
+    frame_protection: Option<FrameProtection>,
     cfg: SimConfig,
     /// The player's level as item rolls read it ([`World::set_player_level`]); `None`:
     /// [`SimConfig::player_level`]. Not saved: the game sets it on a load and on each tick.
@@ -834,6 +862,8 @@ impl<'a> World<'a> {
             non_actor_created: std::collections::BTreeSet::new(),
             next_dynamic: FormId::FIRST_DYNAMIC.0,
             rng: ChaCha8Rng::seed_from_u64(cfg.seed),
+            frame_inventory:None,
+            frame_protection:None,
             touched: None,
         }
     }
@@ -909,6 +939,44 @@ impl<'a> World<'a> {
             changed = true;
         }
         Ok(changed)
+    }
+
+    pub fn frame_inventory(&self)->Option<&str> { self.frame_inventory.as_deref() }
+    /// Independent world half of the typed ledger. Include invalid/deleted
+    /// marker rows so validation refuses them instead of quietly losing a part.
+    pub fn frame_inventory_spawns(&self) -> impl Iterator<Item=FormId> + '_ {
+        self.changed().filter_map(|(id,s)| s.f4pa_typed_owner.then_some(id))
+    }
+
+    pub fn replace_frame_inventory(&mut self, owner:Option<String>) {
+        self.frame_protection = None;
+        self.frame_inventory = owner;
+    }
+
+    pub fn frame_protection(&self) -> Option<FrameProtection> {
+        let p = self.frame_protection?;
+        (self.frame_inventory.is_some()
+            && p.epoch == self.created_epoch()
+            && (if p.frame.is_dynamic() {
+                self.peek(p.frame).is_some_and(|r| r.f4pa_spawned && r.f4pa_typed_owner && !r.deleted() && r.base==p.base)
+            } else {
+                self.placed.get(p.frame).is_some_and(|r| r.base==p.base)
+                    && self.peek(p.frame).is_none_or(|r| !r.deleted() && r.base==p.base)
+            })
+            && self.is_enabled(p.frame).unwrap_or(false)
+            && self.forms.sig(p.base) == Some(*b"FURN"))
+            .then_some(p)
+    }
+
+    /// The mounted gameplay owner supplies this after its current wear transaction.
+    /// Authoritative inventory replacement or World restore clears the projection.
+    pub fn publish_frame_protection(&mut self, value: Option<FrameProtection>) {
+        self.frame_protection = value.filter(|p| {
+            p.slots.iter().enumerate().all(|(i, slot)| slot.is_none_or(|a|
+                a.instance > 0 && a.dt > 0 && a.dt <= 20 && a.condition_milli <= 1000
+                && p.slots[..i].iter().flatten().all(|b| a.instance != b.instance)))
+        });
+        if self.frame_protection().is_none() { self.frame_protection = None; }
     }
 
     pub fn config(&self) -> SimConfig {
@@ -1165,6 +1233,7 @@ impl<'a> World<'a> {
             made_rot: None,
             shot: false,
             f4pa_spawned: false,
+            f4pa_typed_owner: false,
             outfitted: false,
         })
     }
@@ -1914,6 +1983,7 @@ impl<'a> World<'a> {
                     made_rot: None,
                     shot: false,
                     f4pa_spawned: false,
+                    f4pa_typed_owner: false,
                 },
             );
             self.note_dynamic_touch(id, Some(item));
@@ -2751,6 +2821,15 @@ impl<'a> World<'a> {
         self.put_new(id, base, cell, pos, rot, count)
     }
 
+    /// Free next FormID for a two-phase PA spawn. Does not touch the allocator,
+    /// alter reference state or admit a non-furniture base.
+    pub fn preview_power_frame_spawn(&self, base:FormId) -> Option<FormId> {
+        let id=FormId(self.next_dynamic);
+        (id.is_dynamic() && self.next_dynamic.checked_add(1).is_some()
+            && self.forms.sig(base)==Some(*b"FURN") && !self.refs.contains_key(&id)
+            && !self.deleted_created.contains_key(&id) && self.placed.get(id).is_none()).then_some(id)
+    }
+
     /// [`World::place`] under a dynamic FormID the caller chooses, which no reference
     /// has: a co-op guest's copy of a reference the host's game created, under the host's
     /// number, so the two games name it alike [design]. The dynamic counter is left as it
@@ -2806,6 +2885,7 @@ impl<'a> World<'a> {
                 made_rot: Some(rot),
                 shot: false,
                 f4pa_spawned: false,
+                f4pa_typed_owner: false,
             },
         );
         self.note_dynamic_touch(id, Some(base));
@@ -3258,6 +3338,7 @@ fn power_frames_keep_distinct_ownership_and_parked_poses_across_saves() {
     let parked = w.get(a).unwrap();
     parked.pos = [150., 170., 4.];
     parked.rot[2] = 1.5;
+    parked.f4pa_typed_owner = true;
     // Ordinary references and older saves carry no ownership field.
     let legacy = serde_json::to_value(w.peek(ordinary).unwrap()).unwrap();
     assert!(legacy.get("f4pa_spawned").is_none());
@@ -3267,6 +3348,8 @@ fn power_frames_keep_distinct_ownership_and_parked_poses_across_saves() {
     let mut loaded = World::restore(&forms, &refs, &snapshot).unwrap();
     assert_ne!(loaded.created_epoch(), w.created_epoch());
     assert!(loaded.peek(a).unwrap().f4pa_spawned);
+    assert_eq!(loaded.frame_inventory_spawns().collect::<Vec<_>>(),vec![a]);
+    assert!(loaded.peek(b).unwrap().f4pa_spawned && !loaded.peek(b).unwrap().f4pa_typed_owner);
     assert_eq!(loaded.peek(a).unwrap().pos, [150., 170., 4.]);
     assert_eq!(loaded.peek(a).unwrap().rot[2], 1.5);
     assert_eq!(loaded.peek(a).unwrap().cell, cell);
@@ -3279,6 +3362,29 @@ fn power_frames_keep_distinct_ownership_and_parked_poses_across_saves() {
     assert!(!again.non_actor_created().any(|(id, _)| id == a));
     assert!(again.peek(b).unwrap().f4pa_spawned);
     assert!(!again.peek(ordinary).unwrap().f4pa_spawned);
+}
+
+#[cfg(test)]
+#[test]
+fn preview_power_frame_spawn_never_reuses_a_restored_tombstone() {
+    let mut forms=FormStore::default();
+    let base=FormId(0x01000801);
+    forms.sigs.insert(base,*b"FURN");
+    let refs=RefTable::default();
+    let mut w=World::new(&forms,&refs,SimConfig::default());
+    let free=w.preview_power_frame_spawn(base).unwrap();
+    assert_eq!(w.preview_power_frame_spawn(base),Some(free));
+    assert_eq!(w.place_as(free,base,None,[0.;3],[0.;3]).unwrap(),free);
+    w.number_created_from(free.0+1);
+    w.set_deleted(free,true).unwrap();
+    let mut snapshot=w.snapshot();
+    assert_eq!(snapshot.deleted_created.get(&free),Some(&base));
+    snapshot.next_dynamic=free.0;
+    let restored=World::restore(&forms,&refs,&snapshot).unwrap();
+    assert!(restored.peek(free).is_none());
+    assert_eq!(restored.deleted_base(free),Some(base));
+    assert_eq!(restored.preview_power_frame_spawn(base),None);
+    assert_eq!(restored.snapshot().next_dynamic,free.0);
 }
 
 #[cfg(test)]

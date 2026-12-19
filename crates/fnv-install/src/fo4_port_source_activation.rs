@@ -5,7 +5,7 @@ use super::{digest, failure, inspect_stage, read_small, regular, text, Candidate
 use super::producer::PrivateCheck;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -13,6 +13,14 @@ pub const STORE: &str = "f4paport-source-v2-managed";
 pub const CURRENT: &str = "f4paport-source-current-v2.txt";
 const LOCK: &str = "f4paport-source-publication.lock";
 const HEADER: &str = "F4PAPORT-source-selection/2";
+
+#[cfg(windows)]
+#[path = "fo4_port_source_windows_armor_handoff.rs"]
+mod windows_armor_handoff;
+#[cfg(windows)]
+pub use windows_armor_handoff::{
+    ArmorHandoffOffer, admit_transferred_armor_lease, armor_handoff_lock_path,
+};
 
 /// Do not mint this from a setting, environment variable, or successful Prepare.
 /// Grant only once the launcher/engine support the same guarded source presenter,
@@ -202,6 +210,27 @@ fn pointer(sel: &Selection) -> Vec<u8> {
 
 fn cohort(sel: &Selection) -> String { format!("{}-{}", sel.nonce, sel.manifest) }
 
+/// Companion receipt outside the hashed VFS tree. It distinguishes normal
+/// writer output from a disposable or manually copied cohort, not a security
+/// boundary against replacing files as the same local account.
+fn production_armor_receipt(store:&Path, sel:&Selection) -> PathBuf {
+    store.join(format!(".{}.armor-prepare-v1",cohort(sel)))
+}
+fn production_armor_wire(sel:&Selection, manifest:&Manifest) -> String {
+    format!("F4PAPORT-production-armor/1\nnonce\t{}\nmanifest-sha256\t{}\ninstalled\t{}\t{}\n",
+        sel.nonce,sel.manifest,manifest.fnv,manifest.fo4)
+}
+fn pin_production_armor_receipt(home:&Path, sel:&Selection, manifest:&Manifest)
+    -> Result<Option<(PathBuf,File)>,String> {
+    if !manifest.files.contains_key(super::ARMOR_ROLE) { return Ok(None); }
+    let p=production_armor_receipt(&directory(&home.join(STORE))?,sel);
+    let f=pin(&p)?;
+    if read_small(&p,384)? != production_armor_wire(sel,manifest).as_bytes() {
+        return Err(failure("mount needs the exact ordinary Prepare armor receipt"));
+    }
+    Ok(Some((p,f)))
+}
+
 /// Snapshot only an exact parsed pointer. A bad pointer is never silently replaced.
 pub fn stamp(home: &Path) -> Result<Option<Vec<u8>>, String> {
     let path = directory(home)?.join(CURRENT);
@@ -227,9 +256,18 @@ fn explicit_opt_in(home: &Path) -> bool {
 // payloads are read here. The engine independently authenticates every byte.
 fn receipt(home:&Path, bytes_digest:&impl Fn(&[u8])->String)
     ->Result<(Vec<u8>,Selection,PathBuf,Manifest),String> {
+    receipt_for_manifest(home, bytes_digest, None)
+}
+
+fn receipt_for_manifest(home: &Path, bytes_digest: &impl Fn(&[u8])->String, only: Option<&str>)
+    -> Result<(Vec<u8>, Selection, PathBuf, Manifest), String>
+{
     if !explicit_opt_in(home) {return Err(failure("F4PAPORT is off"));}
     let raw=stamp(home)?.ok_or("Prepare F4PAPORT in this profile before playing.")?;
     let sel=selection(&raw)?;
+    if only.is_some_and(|expected| expected != sel.manifest.as_str()) {
+        return Err(failure("selection differs from the authenticated armor handoff"));
+    }
     let stage=directory(&home.join(STORE).join(cohort(&sel)))?;
     let b=read_small(&stage.join(CONTRACT),128<<10)?;
     if bytes_digest(&b)!=sel.manifest {return Err(failure("stale /2 installation receipt"));}
@@ -245,6 +283,21 @@ pub(crate) fn installed_receipt(home:&Path,fnv:&Path,fo4:&Path,bytes_digest:impl
         return Err(failure("package selection changed while reading receipt"));
     }
     Ok(sel.manifest)
+}
+
+/// Status metadata only, not permission to launch or skip actual VFS admission.
+pub(crate) fn installed_format_receipt(home:&Path,fnv:&Path,fo4:&Path,bytes_digest:impl Fn(&[u8])->String)
+    -> Result<(String,bool),String> {
+    let (home,_,_)=user_roots(home,fnv,fo4)?;
+    let (raw,sel,_,m)=receipt(&home,&bytes_digest)?;
+    let armor=m.files.contains_key(super::ARMOR_ROLE);
+    if armor && presenter_ready_for_qa(&home).is_none() {
+        let _proof=pin_production_armor_receipt(&home,&sel,&m)?;
+    }
+    if stamp(&home)?.as_deref()!=Some(raw.as_slice()) || !explicit_opt_in(&home) {
+        return Err(failure("package selection changed while reading receipt"));
+    }
+    Ok((sel.manifest,armor))
 }
 
 // Windows is the only production source presenter. Deny mutation or path
@@ -267,15 +320,197 @@ fn pin(path:&Path)->Result<File,String>{
     Ok(file)
 }
 
+/// The /2 ESP is a small generated role. Never use this path to buffer another role.
+const MAX_CHECKED_ESP: u64 = 32 << 10;
+
+fn read_checked_esp(file: &File, n: u64, expected: &str) -> Result<Vec<u8>, String> {
+    read_pinned_catalog_input(file, n, expected, MAX_CHECKED_ESP)
+}
+
+fn read_pinned_catalog_input(file: &File, n: u64, expected: &str, bound: u64) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    if n == 0 || n > bound || !digest(expected, 64) {
+        return Err(failure("invalid checked ESP size or digest"));
+    }
+    let meta = file.metadata().map_err(|_| failure("cannot inspect the checked ESP handle"))?;
+    if !meta.is_file() || meta.len() != n {
+        return Err(failure("checked ESP handle length differs from its role"));
+    }
+    let mut reader = file;
+    let mut bytes = vec![0; n as usize];
+    reader.seek(SeekFrom::Start(0))
+        .and_then(|_| reader.read_exact(&mut bytes))
+        .map_err(|_| failure("cannot read the checked ESP handle"))?;
+    if reader.read(&mut [0; 1]).map_err(|_| failure("checked ESP end read failed"))? != 0 {
+        return Err(failure("checked ESP length changed during read"));
+    }
+    if format!("{:x}", Sha256::digest(&bytes)) != expected {
+        return Err(failure("checked ESP role digest changed"));
+    }
+    Ok(bytes)
+}
+
+/// This proof can only read roles already present in the selected manifest's
+/// exact authenticated closure. It does not extend /2 or accept a loose sidecar.
+pub struct CheckedArmorCatalogRole<'a> {
+    guard: &'a MountGuard,
+    bytes: Vec<u8>,
+}
+impl CheckedArmorCatalogRole<'_> {
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+    pub fn has_asset(&self, role: &str, digest: &str) -> bool {
+        self.guard.inventory.files.get(role).is_some_and(|r| r.sha == digest)
+            && self.guard.pinned.get(&self.guard.stage.join(role)).is_some_and(|(d,_)| d == digest)
+    }
+    pub fn checked_esp(&self) -> Result<Vec<u8>, String> {
+        self.guard.read_inventory_input(super::super::PLUGIN, 512 << 10)
+    }
+}
+
 pub struct MountGuard {
     home:PathBuf, stage:PathBuf, raw:Vec<u8>, inventory:Manifest,
     pinned:std::collections::BTreeMap<PathBuf,(String,File)>,
     _settings:Vec<File>, _lock:File, presenter:PresenterReady,
+    production_armor_receipt:Option<(PathBuf,File)>,
 }
 impl MountGuard {
+    pub fn has_armor_inventory(&self) -> bool { self.inventory.files.contains_key(super::ARMOR_ROLE) }
+    pub fn armor_asset_roles(&self) -> impl Iterator<Item=&str> {
+        self.inventory.files.keys().filter(|r| super::armor_role(r).is_some()).map(String::as_str)
+    }
+
+    /// Open only a named validated official master. No arbitrary directory,
+    /// glob, path separator, or re-open after the verified handle is captured.
+    pub fn checked_armor_source(&self, basename: &str, expected: &str) -> Result<File,String> {
+        if !self.has_armor_inventory() || !digest(expected,64)
+            || !matches!(basename, "fallout4.esm" | "dlcrobot.esm" | "dlcworkshop01.esm" |
+                "dlccoast.esm" | "dlcworkshop02.esm" | "dlcworkshop03.esm" | "dlcnukaworld.esm" |
+                "ccbgsfo4044-hellfirepowerarmor.esl" | "ccbgsfo4115-x02.esl" |
+                "ccfsvfo4007-halloween.esl" | "ccotmfo4001-remnants.esl")
+        { return Err(failure("not a declared official armor source")); }
+        let root=super::super::root(&self.home).ok_or_else(||failure("no original Fallout 4 root"))?;
+        let root=directory(&super::super::data_dir(&root)?)?;
+        if basename=="fallout4.esm" {
+            let (sha,file)=self.pinned.get(&root.join("Fallout4.esm")).ok_or_else(||failure("base armor source was not pinned"))?;
+            if sha!=expected || self.inventory.fo4!=expected {
+                return Err(failure("base armor source differs from the active cohort"));
+            }
+            return file.try_clone().map_err(|e|failure(&e.to_string()));
+        }
+        let mut hit=None;
+        for row in fs::read_dir(&root).map_err(|e| failure(&e.to_string()))? {
+            let row=row.map_err(|e| failure(&e.to_string()))?;
+            if row.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(basename)) {
+                if hit.replace(row.path()).is_some() { return Err(failure("ambiguous official source filename")); }
+            }
+        }
+        let path=hit.ok_or_else(||failure(&format!("required source not installed: {basename}")))?;
+        let f=pin(&path)?;
+        let n=f.metadata().map_err(|e|failure(&e.to_string()))?.len();
+        if n==0 || n> 1024<<20 { return Err(failure("invalid source master size")); }
+        use sha2::{Digest,Sha256};
+        let mut r=&f;
+        let mut sha=Sha256::new();
+        let mut buf=vec![0u8; 64*1024];
+        let mut read=0u64;
+        loop {
+            let k=r.read(&mut buf).map_err(|e|failure(&e.to_string()))?;
+            if k==0 { break; }
+            read+=k as u64;
+            if read>n { return Err(failure("official armor source length changed")); }
+            sha.update(&buf[..k]);
+        }
+        if read!=n || format!("{:x}",sha.finalize())!=expected {
+            return Err(failure(&format!("official armor source changed: {basename}")));
+        }
+        Ok(f)
+    }
+    /// /2 is deliberately missing this role. A future distinct importer/mount
+    /// schema must approve an exact extended roster before this can succeed.
+    pub fn checked_armor_catalog_role(&self) -> Result<CheckedArmorCatalogRole<'_>, String> {
+        self.check_mount()?;
+        let bytes = self.read_inventory_input("F4PAPORT-armor-catalog-v1.json", 2 << 20)?;
+        Ok(CheckedArmorCatalogRole { guard: self, bytes })
+    }
+
+    /// Only a cohort selected by the verified normal launcher writer can be
+    /// considered for production balancing rules. A QA build cannot use this.
+    pub fn checked_production_armor_catalog_role(&self) -> Result<CheckedArmorCatalogRole<'_>,String> {
+        if self.presenter.qa_home.is_some() || cfg!(feature="f4paport-source-qa") {
+            return Err(failure("disposable QA is not a production armor source"));
+        }
+        let (receipt,_pin)=self.production_armor_receipt.as_ref()
+            .ok_or_else(||failure("no pinned production armor receipt"))?;
+        let sel=selection(&self.raw)?;
+        if read_small(receipt,384)? != production_armor_wire(&sel,&self.inventory).as_bytes() {
+            return Err(failure("production armor receipt changed"));
+        }
+        self.checked_armor_catalog_role()
+    }
+
+    /// Parked armor transforms come only from the exact pinned /3 package, not loose VFS.
+    pub fn checked_armor_park_binds(&self) -> Result<Option<Vec<u8>>, String> {
+        self.inventory.files.contains_key(super::ARMOR_PARK_BIND)
+            .then(||self.read_inventory_input(super::ARMOR_PARK_BIND,16<<10)).transpose()
+    }
+
+    /// Read the ordinary Prepare stock-action role only through the
+    /// selected pinned handle. No loose VFS path can satisfy this request.
+    pub fn checked_worn_catalog_role(&self) -> Result<Vec<u8>, String> {
+        if !self.inventory.files.contains_key(super::ARMOR_WORN_CATALOG) {
+            return Err(failure("native worn-action catalog not prepared; run Prepare again"));
+        }
+        self.read_inventory_input(super::ARMOR_WORN_CATALOG, 2 << 20)
+    }
+
+    /// Read the exact exterior role from the selected pinned Prepare inventory.
+    pub fn checked_worn_exterior_role(&self) -> Result<Vec<u8>, String> {
+        if !self.inventory.files.contains_key(super::ARMOR_WORN_EXTERIOR) {
+            return Err(failure("native exterior guides not prepared; run Prepare again"));
+        }
+        self.read_inventory_input(super::ARMOR_WORN_EXTERIOR, 1 << 20)
+    }
+
+    /// Cheap live selector check. Existing pinned handles protect file bytes;
+    /// the full mount inventory still has to be revalidated at commit.
+    pub fn check_armor_catalog_selection(&self) -> Result<(), String> {
+        self.presenter.check_profile(&self.home)?;
+        if !explicit_opt_in(&self.home) || stamp(&self.home)?.as_deref()!=Some(self.raw.as_slice()) {
+            return Err(failure("selection changed before armor catalog use"));
+        }
+        Ok(())
+    }
+
+    fn read_inventory_input(&self, role: &str, cap: u64) -> Result<Vec<u8>, String> {
+        let row = self.inventory.files.get(role).ok_or_else(|| failure("authenticated catalog input not declared"))?;
+        let (digest, handle) = self.pinned.get(&self.stage.join(role))
+            .ok_or_else(|| failure("authenticated catalog input is not pinned"))?;
+        if &row.sha != digest { return Err(failure("catalog input pin differs from its manifest")); }
+        read_pinned_catalog_input(handle, row.n, digest, cap)
+    }
+
     // No consumer can obtain a guard from the UI receipt. This metadata walk
     // catches unknown VFS additions, even empty directories, during startup.
+    /// Read only the selected ESP, not a caller-provided path or a second handle.
+    /// The manifest size and actual handle size are checked before allocation.
+    pub fn checked_esp(&self) -> Result<Vec<u8>, String> {
+        let role = super::super::PLUGIN;
+        let row = self.inventory.files.get(role).ok_or_else(|| failure("missing checked ESP role"))?;
+        let (approved, file) = self.pinned.get(&self.stage.join(role))
+            .ok_or_else(|| failure("missing checked ESP pin"))?;
+        if approved != &row.sha {
+            return Err(failure("ESP pin does not match the manifest role"));
+        }
+        read_checked_esp(file, row.n, &row.sha)
+    }
+
     pub fn confirm(self)->Result<(),String>{
+        self.check_mount()
+    }
+
+    /// Same mount check without dropping the explicitly held startup lease.
+    /// The engine keeps it until it has verified the winning parsed object.
+    pub fn check_mount(&self)->Result<(),String>{
         self.presenter.check_profile(&self.home)?;
         if !explicit_opt_in(&self.home) || stamp(&self.home)?.as_deref()!=Some(self.raw.as_slice()) {
             return Err(failure("selection changed before mount"));
@@ -298,13 +533,27 @@ pub(crate) fn admit(home:&Path, fnv:&Path, presenter:PresenterReady,
 
 fn admit_under_lock(home:PathBuf,fnv:&Path,presenter:PresenterReady,
     hash:impl Fn(&Path)->Result<String,String>,bytes_digest:impl Fn(&[u8])->String,lock:File)
-    ->Result<(Candidate,PathBuf,MountGuard),String>{
+    -> Result<(Candidate,PathBuf,MountGuard),String>{
+    admit_selected_under_lock_for_schema(home,fnv,presenter,hash,bytes_digest,lock,None,false)
+}
+
+fn admit_selected_under_lock_for_schema(
+    home: PathBuf, fnv: &Path, presenter: PresenterReady,
+    hash: impl Fn(&Path)->Result<String,String>, bytes_digest: impl Fn(&[u8])->String,
+    lock: File, only: Option<&str>, require_armor: bool,
+) -> Result<(Candidate, PathBuf, MountGuard), String> {
     presenter.check_profile(&home)?;
     let mut files=vec![pin(&home.join(CURRENT))?,pin(&home.join(super::super::ENABLED))?,
         pin(&home.join(super::super::SETTINGS))?];
     let fo4=super::super::data_dir(&super::super::root(&home).ok_or("Select the installed Fallout 4 folder.")?)?;
     let (home,fnv,fo4)=user_roots(&home,fnv,&fo4)?;
-    let (raw,sel,stage,inventory)=receipt(&home,&bytes_digest)?;
+    let (raw,sel,stage,inventory)=receipt_for_manifest(&home,&bytes_digest,only)?;
+    if require_armor && !inventory.files.contains_key(super::ARMOR_ROLE) {
+        return Err(failure("handoff requires the authenticated /3 armor manifest"));
+    }
+    let production_armor_receipt=if presenter.qa_home.is_none() {
+        pin_production_armor_receipt(&home,&sel,&inventory)?
+    } else {None};
     files.push(pin(&stage.join(CONTRACT))?);
     let pinned=std::cell::RefCell::new(std::collections::BTreeMap::new());
     // Both masters and all inventoried roles are pinned *before* hashing.
@@ -323,7 +572,7 @@ fn admit_under_lock(home:PathBuf,fnv:&Path,presenter:PresenterReady,
         return Err(failure("incomplete or changed /2 cohort before mount"));
     }
     let guard=MountGuard{home,stage:stage.clone(),raw,inventory,pinned:pinned.into_inner(),_settings:files,
-        _lock:lock,presenter};
+        _lock:lock,presenter,production_armor_receipt};
     Ok((candidate,stage,guard))
 }
 
@@ -342,6 +591,10 @@ pub fn read_candidate(
     let sel = selection(&raw)?;
     let stage = directory(&home.join(STORE).join(cohort(&sel)))?;
     let c = inspect_stage(&stage, &sel, &fnv, &fo4, &hash, &bytes_digest)?;
+    if presenter.qa_home.is_none() {
+        let manifest=Manifest::parse(&read_small(&stage.join(CONTRACT),128<<10)?,&sel)?;
+        let _proof=pin_production_armor_receipt(&home,&sel,&manifest)?;
+    }
     presenter.check_runtime(&c)?;
     presenter.check_profile(&home)?;
     if !explicit_opt_in(&home) { return Ok(None); }
@@ -371,6 +624,10 @@ pub(crate) fn verified_layer(
     }
     let stage = directory(&home.join(STORE).join(cohort(&sel)))?;
     let candidate = inspect_stage(&stage, &sel, &fnv, &fo4, &hash, &bytes_digest)?;
+    if ready.qa_home.is_none() {
+        let manifest=Manifest::parse(&read_small(&stage.join(CONTRACT),128<<10)?,&sel)?;
+        let _proof=pin_production_armor_receipt(&home,&sel,&manifest)?;
+    }
     ready.check_runtime(&candidate)?;
     ready.check_profile(&home)?;
     if !explicit_opt_in(&home) { return Ok(None); }
@@ -471,7 +728,11 @@ pub fn publish_verified(
     let s = scope(home, job, fnv, fo4)?;
     let opted_in = || explicit_opt_in(&s.home);
     if !opted_in() { return Err(failure("explicit source /2 opt-in required")); }
-    let src = directory(&s.job.join(format!("inhibited-runtime-{nonce}")))?;
+    if checked.production_armor() && presenter.qa_home.is_some() {
+        return Err(failure("QA presenter cannot publish ordinary armor"));
+    }
+    let prefix=if checked.production_armor() {"inhibited-armor-runtime"} else {"inhibited-runtime"};
+    let src = directory(&s.job.join(format!("{prefix}-{nonce}")))?;
     if directory(&checked.directory)? != src {
         return Err(failure("source /2 candidate must be this exact private producer result"));
     }
@@ -483,7 +744,8 @@ pub fn publish_verified(
         return Err(failure("validated source /2 manifest changed"));
     }
     let manifest = Manifest::parse(&manifest_bytes, &sel)?;
-    if manifest.files.len() != checked.roles {
+    if manifest.files.contains_key(super::ARMOR_ROLE)!=checked.production_armor()
+        || manifest.files.len() != checked.roles {
         return Err(failure("validated source /2 role count changed"));
     }
 
@@ -542,6 +804,13 @@ pub fn publish_verified(
     presenter.check_runtime(&inspect_stage(&pending, &sel, &s.fnv, &s.fo4, &hash, &bytes_digest)?)?;
     still_current()?;
     fs::rename(&pending, &final_dir).map_err(|_| failure("could not seal source /2 cohort directory"))?;
+    if checked.production_armor() {
+        let sidecar=production_armor_receipt(&store,&sel);
+        crate::guard_write(&sidecar, None).map_err(|e| e.to_string())?;
+        still_current()?;
+        write_new(&sidecar,production_armor_wire(&sel,&manifest).as_bytes())
+            .map_err(|_|failure("could not seal the ordinary armor receipt"))?;
+    }
     commit_selection(&s.home, &sel, still_current)?;
     Ok(Published { manifest: sel.manifest })
 }
@@ -587,6 +856,32 @@ mod tests {
         fs::remove_file(receipt).unwrap();
         for name in HOSTS { fs::remove_file(dir.join(name)).unwrap(); }
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn ordinary_armor_receipt_rejects_unsealed_or_different_cohort() {
+        let home=fixture("production-armor-sidecar");
+        let store=mkdir_exact(&home.join(STORE)).unwrap();
+        let sel=Selection { nonce:"ab".repeat(16), manifest:"cd".repeat(32) };
+        let mut manifest=Manifest {
+            files:Default::default(), meshes:Vec::new(), stock_head:"12".repeat(32),
+            fnv:"34".repeat(32), fo4:"56".repeat(32),
+        };
+        assert!(pin_production_armor_receipt(&home,&sel,&manifest).unwrap().is_none());
+        manifest.files.insert(super::super::ARMOR_ROLE.to_owned(), super::super::Entry { n:12, sha:"ef".repeat(32) });
+        assert!(pin_production_armor_receipt(&home,&sel,&manifest).is_err());
+        let path=production_armor_receipt(&store,&sel);
+        write_new(&path,production_armor_wire(&sel,&manifest).as_bytes()).unwrap();
+        let receipt=pin_production_armor_receipt(&home,&sel,&manifest).unwrap().unwrap();
+        assert_eq!(receipt.0,path);
+        drop(receipt);
+        let wrong=Selection{nonce:sel.nonce.clone(),manifest:"01".repeat(32)};
+        assert!(pin_production_armor_receipt(&home,&wrong,&manifest).is_err());
+        manifest.fo4="98".repeat(32);
+        assert!(pin_production_armor_receipt(&home,&sel,&manifest).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(store).unwrap();
+        fs::remove_dir(home).unwrap();
     }
 
     #[test]
@@ -668,6 +963,62 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(),b"original");
         drop(held);
         fs::remove_file(path).unwrap();
+        fs::remove_dir(home).unwrap();
+    }
+
+    #[test]
+    fn checked_esp_reads_the_exact_pinned_role_and_refuses_stale_cohort() {
+        use sha2::{Digest, Sha256};
+        let home = fixture("checked-esp");
+        let role = super::super::super::PLUGIN;
+        let path = home.join(role);
+        let bytes = b"synthetic pinned role, not an installed plugin";
+        let sha = format!("{:x}", Sha256::digest(bytes));
+        write_new(&path, bytes).unwrap();
+        let file = pin(&path).unwrap();
+        let entry = super::super::Entry { n: bytes.len() as u64, sha: sha.clone() };
+        let mut checked = MountGuard {
+            home: home.clone(), stage: home.clone(), raw: Vec::new(),
+            inventory: Manifest { files: [(role.into(), entry)].into(), meshes: Vec::new(),
+                stock_head: String::new(), fnv: String::new(), fo4: String::new() },
+            pinned: [(path.clone(), (sha.clone(), file))].into(),
+            _settings: Vec::new(), _lock: acquire(&home).unwrap(),
+            presenter: test_fixture_capability(false),
+            production_armor_receipt:None,
+        };
+        assert_eq!(checked.checked_esp().unwrap().as_slice(), bytes);
+        assert_eq!(checked.checked_esp().unwrap().as_slice(), bytes); // reads the same handle from zero each time
+        #[cfg(windows)]
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        #[cfg(not(windows))]
+        {
+            let old = home.join("old-owned-role");
+            fs::rename(&path, &old).unwrap();
+            write_new(&path, b"same path, different file").unwrap();
+            assert_eq!(checked.checked_esp().unwrap().as_slice(), bytes); // no path reopen
+            fs::remove_file(old).unwrap();
+        }
+
+        let row = checked.inventory.files.get_mut(role).unwrap();
+        row.n = MAX_CHECKED_ESP + 1;
+        assert!(checked.checked_esp().unwrap_err().contains("invalid checked ESP size"));
+        let row = checked.inventory.files.get_mut(role).unwrap();
+        row.n = bytes.len() as u64 - 1;
+        assert!(checked.checked_esp().unwrap_err().contains("handle length"));
+        let row = checked.inventory.files.get_mut(role).unwrap();
+        row.n = bytes.len() as u64;
+        row.sha = "11".repeat(32);
+        assert!(checked.checked_esp().unwrap_err().contains("pin does not match"));
+        checked.pinned.get_mut(&path).unwrap().0 = "11".repeat(32);
+        assert!(checked.checked_esp().unwrap_err().contains("role digest changed"));
+        let row = checked.inventory.files.get_mut(role).unwrap();
+        row.sha = "f".repeat(63);
+        checked.pinned.get_mut(&path).unwrap().0 = "f".repeat(63);
+        assert!(checked.checked_esp().unwrap_err().contains("invalid checked ESP size or digest"));
+
+        drop(checked);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(home.join(LOCK)).unwrap();
         fs::remove_dir(home).unwrap();
     }
 

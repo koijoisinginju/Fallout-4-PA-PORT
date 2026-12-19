@@ -33,7 +33,9 @@ def read_worn(fo4, addon, include_directional=False, include_unarmed=False):
                    for i,pose in enumerate(rest)] for j in range(a.num_frames)]
         clips[name] = dict(duration=a.duration,frames=frames,root_motion=a.root_motion)
         keys = {"FootLeft", "FootRight", "FootSprintLeft", "FootSprintRight",
-                "JumpDown", "PowerArmorHardLanding", "weaponSwing",
+                "FootUp", "JumpUp", "JumpDown", "PowerArmorHardLanding", "weaponSwing",
+                "SoundPlay.WPNHandPowerArmorAttackA", "SoundPlay.WPNHandPowerArmorAttackB",
+                "SoundPlay.WPNHandPowerArmorAttackC", "SoundPlay.WPNHandPowerArmorAttackD",
                 "SoundPlay.WPNUnarmedDraw", "SoundPlay.WPNUnarmedSheathe"}
         clips[name]["audio_keys"] = sorted((m.time,m.text) for m in a.annotations
                                            if m.text in keys and 0 <= m.time <= a.duration)

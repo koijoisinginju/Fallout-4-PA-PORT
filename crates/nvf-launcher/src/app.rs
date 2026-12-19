@@ -181,9 +181,9 @@ struct PortInput {
 }
 
 impl PortInput {
-    fn verify(self, launch:bool) -> Result<String, String> {
+    fn verify(self, launch:bool) -> Result<(String,bool), String> {
         use fnv_install::fo4_port as port;
-        let digest=port::installed_receipt(&self.home,&self.data)?;
+        let digest=port::installed_format_receipt(&self.home,&self.data)?;
         // Do not run an unpaired EXE. The engine is the single authority for
         // package bytes; it will never open a world on a receipt alone.
         if launch { port::source_contract::activation::presenter_for(&self.home)?; }
@@ -194,11 +194,11 @@ impl PortInput {
 struct PortCheck {
     input: PortInput,
     intent: PortIntent,
-    rx: Receiver<Result<String, String>>,
+    rx: Receiver<Result<(String,bool), String>>,
 }
 
 impl PortCheck {
-    fn poll(slot: &mut Option<Self>) -> Option<(PortInput, PortIntent, Result<String, String>)> {
+    fn poll(slot: &mut Option<Self>) -> Option<(PortInput, PortIntent, Result<(String,bool), String>)> {
         use std::sync::mpsc::TryRecvError;
         let result = match slot.as_ref()?.rx.try_recv() {
             Ok(result) => result,
@@ -231,6 +231,7 @@ pub struct App {
     game_edit: String,
     fo4_edit: String,
     fo4_tools: t45_prepare::ToolPaths,
+    fo4_prepare_neutral: bool,
     fo4_prepare: Option<t45_prepare::Job>,
     fo4_finishing: Option<t45_prepare::Finishing>,
     fo4_result: Option<(String, bool)>,
@@ -583,6 +584,7 @@ impl App {
             game_edit: String::new(),
             fo4_edit: String::new(),
             fo4_tools: t45_prepare::ToolPaths::default(),
+            fo4_prepare_neutral: false,
             fo4_prepare: None,
             fo4_finishing: None,
             fo4_result: None,
@@ -809,6 +811,7 @@ impl App {
         self.game_edit = Config::from_ini(&self.ini_text).game_dir.map(|p| p.display().to_string()).unwrap_or_default();
         self.fo4_edit = self.home.as_ref().and_then(|h| fnv_install::fo4_port::root(&h.root)).map(|p| p.display().to_string()).unwrap_or_default();
         self.fo4_tools = self.home.as_ref().map(|h| t45_prepare::ToolPaths::load(&h.root)).unwrap_or_default();
+        self.fo4_prepare_neutral=false;
         self.ini = IniForm::read(&self.ini_text);
         // None set: the box starts on Steam's usual folder when the game is there; it is
         // stored only by Save (#2938).
@@ -1044,21 +1047,22 @@ impl App {
             if self.fo4_check.is_some() { ctx.request_repaint_after(Duration::from_millis(150)); }
             return;
         };
-        let result = checked.and_then(|digest| {
+        let result = checked.and_then(|(digest,armor)| {
             if self.port_busy() || self.fo4_prepare.is_some() || self.fo4_finishing.is_some()
                 || matches!(self.upd, Upd::Installing | Upd::Closing) || self.port_input()? != input
                 || !input.selector.ends_with(format!("manifest-sha256\t{digest}\n").as_bytes()) {
                 return Err("F4PAPORT settings or package changed. Check again.".into());
             }
-            Ok(digest)
+            Ok((digest,armor))
         });
         match result {
             Err(why) => {
                 if !matches!(intent, PortIntent::Status) { self.page = Page::F4Pa; }
                 self.fo4_result = Some((why, true));
             }
-            Ok(digest) => {
-                self.fo4_result = Some((format!("Installed: /2 · {}. Files checked at game start.", &digest[..12]), false));
+            Ok((digest,armor)) => {
+                let format=if armor{"/3"}else{"/2"};
+                self.fo4_result = Some((format!("Installed: {format} · {}. Files checked at game start.", &digest[..12]), false));
                 match intent {
                     PortIntent::Status => {}
                     PortIntent::Game(start) => self.spawn_game(ctx, start, input.exe, Some(&digest)),
@@ -6166,6 +6170,7 @@ impl App {
 
     fn record_prepare(&mut self, result: Result<String, String>, cancelled: bool) {
         let (message, bad, details) = match result {
+            Ok(detail) if detail.starts_with("Installed: /3.") => ("Installed: /3. Files checked at game start.", false, detail),
             Ok(detail) => ("Installed: /2. Files checked at game start.", false, detail),
             Err(detail) if cancelled => ("Cancelled. Previous package unchanged.", false, detail),
             Err(detail) => ("Preparation failed. See F4PAPORT-Prepare.log in your profile.", true, detail),
@@ -6175,7 +6180,9 @@ impl App {
             fnv_install::guard_write(&path, launch::game_from_ini(&self.ini_text).as_ref()).is_ok()
                 && fnv_install::write_whole(&path, details.as_bytes()).is_ok()
         });
-        let text = if bad && !logged { format!("Preparation failed: {details}") } else { message.into() };
+        let text = if bad && details.starts_with("Ordinary armor converter failed") {
+            details
+        } else if bad && !logged { format!("Preparation failed: {details}") } else { message.into() };
         self.fo4_result = Some((text, bad));
     }
 
@@ -6291,13 +6298,17 @@ impl App {
         }
         ui.add_space(8.0);
         if source_only {
-            if ui.add_enabled(editable && port::enabled(&h.root), egui::Button::new("Prepare F4PAPORT")).clicked() {
+            let can_prepare=editable && port::enabled(&h.root);
+            ui.add_enabled(can_prepare,egui::Checkbox::new(&mut self.fo4_prepare_neutral,
+                "Use static Tesla and Overboss models without glow or electricity"));
+            if ui.add_enabled(can_prepare, egui::Button::new("Prepare F4PAPORT")).clicked() {
                 self.message = None;
                 self.fo4_result = None;
                 match launch::game_from_ini(&self.ini_text)
                     .ok_or_else(|| "Save a valid Fallout: New Vegas Data path first.".to_owned())
-                    .and_then(|game|t45_prepare::Job::start_source_preflight(
-                        &h.root, &game.data, Path::new(self.fo4_edit.trim()), &self.fo4_tools)) {
+                    .and_then(|game| t45_prepare::Job::start_source_armor(
+                        &h.root, &game.data, Path::new(self.fo4_edit.trim()), &self.fo4_tools, self.fo4_prepare_neutral,
+                    )) {
                     Ok(job) => { self.fo4_prepare = Some(job); ui.ctx().request_repaint(); }
                     Err(e) => self.fo4_result = Some((e,true)),
                 }
@@ -6984,10 +6995,10 @@ mod tests {
             selector: vec![1], exe: "game".into() };
         let mut slot = Some(PortCheck { input: input.clone(), intent: PortIntent::Game(Start::MainMenu), rx });
         assert!(PortCheck::poll(&mut slot).is_none() && slot.is_some());
-        tx.send(Ok("digest".into())).unwrap();
+        tx.send(Ok(("digest".into(),true))).unwrap();
         let (got, intent, ok) = PortCheck::poll(&mut slot).unwrap();
         assert!(got == input && matches!(intent, PortIntent::Game(Start::MainMenu)));
-        assert_eq!(ok.unwrap(), "digest");
+        assert_eq!(ok.unwrap(), ("digest".to_owned(),true));
         assert!(PortCheck::poll(&mut slot).is_none() && slot.is_none());
         let (tx, rx) = channel();
         let mut slot = Some(PortCheck { input, intent: PortIntent::Status, rx });

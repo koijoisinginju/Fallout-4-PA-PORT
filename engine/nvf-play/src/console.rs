@@ -108,6 +108,9 @@ pub struct ConsoleReply {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConsoleSet;
 
+mod armor_parts;
+pub use armor_parts::ArmorPartCommand;
+
 /// Capture the exact selected reference and world at submission, never at dispatch.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PowerFrameCommand {
@@ -119,6 +122,7 @@ pub enum PowerFrameCommand {
 #[derive(Resource, Default)]
 pub struct Console {
     pub power_frame_command: Option<(u64, PowerFrameCommand)>,
+    pub armor_part_command: Option<(u64, ArmorPartCommand)>,
     selection_epoch: Option<u64>,
     pub open: bool,
     /// The pause menu's Console entry asked for it (the player's Replace Help With Console
@@ -613,7 +617,7 @@ fn typing(
     for l in std::mem::take(&mut save_log.0) {
         c.print(l);
     }
-    let mut submit: Vec<String> = Vec::new();
+    let mut submit: Vec<(String,bool)> = Vec::new();
     let mut wheel_steps = 0i32;
     // A world aid (`crate::pause::WorldAidClock`): with NVF_PLAY_AIDS_FROM_SCRIPTS it
     // waits for the scripts, which most lines need.
@@ -630,7 +634,7 @@ fn typing(
         } else {
             info!("test aid NVF_PLAY_TEST_CONSOLE: {line}");
         }
-        submit.push(line);
+        submit.push((line,false));
     }
     for k in typed.iter().filter(|k| k.state.is_pressed()) {
         // The key that opens and closes the console types nothing.
@@ -646,7 +650,7 @@ fn typing(
             continue;
         }
         match &k.logical_key {
-            Key::Enter => submit.push(std::mem::take(&mut c.input)),
+            Key::Enter => submit.push((std::mem::take(&mut c.input),true)),
             Key::Backspace => {
                 c.input.pop();
             }
@@ -676,7 +680,7 @@ fn typing(
     }
     // Each line once in the history, then its statements one by one.
     let mut runs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    for line in submit {
+    for (line, manual) in submit {
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
@@ -687,6 +691,20 @@ fn typing(
             if c.remember_history {
                 c.save_history();
             }
+        }
+        if let Some(request) = armor_parts::parse(&line) {
+            c.print(format!("> {line}"));
+            if !manual || line.contains(';') {
+                c.print("Type armor commands directly, on their own console line.");
+            } else if c.armor_part_command.is_some() || c.power_frame_command.is_some() || !runs.is_empty() {
+                c.print("Run one power armor command at a time.");
+            } else {
+                match request {
+                    Ok(op)=>c.armor_part_command=Some((sim.world.created_epoch(),op)),
+                    Err(reason)=>c.print(reason),
+                }
+            }
+            continue;
         }
         let parts = statements(&line);
         if parts.len() > 1 {
@@ -703,6 +721,10 @@ fn typing(
             if let Some(rec) = c.recording.as_mut().filter(|r| r.len() < RBAT_MAX) {
                 rec.push(line.clone());
             }
+        }
+        if armor_parts::parse(&line).is_some() || c.armor_part_command.is_some() {
+            c.print("Type armor commands directly, on their own console line.");
+            continue;
         }
         if matches!(lower.as_str(), "f4paspawn" | "f4padespawn") {
             if !rest.is_empty() {
@@ -815,7 +837,9 @@ fn typing(
                     }
                 }
             }
-            "help" if ["f4pa", "f4paspawn", "f4padespawn"].iter().any(|s| rest.eq_ignore_ascii_case(s)) => {
+            "help" if ["f4pa", "f4paspawn", "f4padespawn", "f4palist", "f4paadd"].iter().any(|s| rest.eq_ignore_ascii_case(s)) => {
+                c.print("f4palist: list the parts in this installed /3 catalog and their exact keys.");
+                c.print("f4paadd <key from f4palist>: add one armor part in full condition to the typed player bag.");
                 c.print("f4paspawn: place a power armor frame on clear ground ahead.");
                 c.print("f4padespawn: remove only the selected empty frame created by f4paspawn.");
             }

@@ -20,6 +20,35 @@ fn world()->(PhysWorld,RigidBodyHandle) {
 }
 
 #[test]
+fn frame_registration_distinguishes_same_ref_replacement_and_foreign_leaves() {
+    let a = 0x0100_0800;
+    let b = 0x0100_0810;
+    let mut phys = PhysWorld::new(PhysParams::default());
+    let p = [10., 20., 30.];
+    let s = shape(Motion::Static);
+    let added = phys.add_ref(&pose(a, p), &[s.clone()]);
+    assert_eq!(added.bodies, 1);
+    assert!(added.errors.is_empty());
+    let before = phys.current_frame_registration(a).unwrap();
+    assert_eq!(phys.current_frame_registration(a).unwrap(), before);
+    assert!(phys.current_frame_registration(b).is_none());
+    assert_eq!(phys.add_ref(&pose(b, p), &[s.clone()]).bodies, 1);
+    assert_ne!(phys.current_frame_registration(b).unwrap(), before);
+    assert!(phys.remove_ref(a));
+    assert!(phys.current_frame_registration(a).is_none());
+    assert_eq!(phys.add_ref(&pose(a, p), &[s]).bodies, 1);
+    let after = phys.current_frame_registration(a).unwrap();
+    assert_ne!(before, after, "same id and pose must not revive the removed registration");
+    let h = phys.refs[&a][0];
+    let l = phys.w.bodies[h].colliders()[0];
+    let original = phys.w.colliders[l].user_data;
+    phys.w.colliders[l].user_data = Owner::Ref { form_id: b, object: 0, layer: 1 }.encode_segment(0);
+    assert!(phys.current_frame_registration(a).is_none());
+    phys.w.colliders[l].user_data = original;
+    assert_eq!(phys.current_frame_registration(a).unwrap(), after);
+}
+
+#[test]
 fn nonzero_user_torque_survives_query_and_produces_later_angular_motion() {
     let (mut w,h)=world();
     w.w.bodies[h].add_torque(rapier3d::math::Vector::new(1.,2.,3.),true);

@@ -8,7 +8,8 @@ import json
 from mathutils import Matrix, Quaternion, Vector
 from worn_source import read_worn
 
-_TRAVEL=("armor_walk", "armor_run", "armor_sprint", "crouch_walk",
+_TRAVEL=("armor_walk", "armor_run", "armor_sprint", "crouch_walk", "crouch_run",
+         "jump_walk", "jump_run", "fall_walk", "fall_run", "land_walk", "land_run",
          "fists_walk_", "fists_run_", "fists_sprint")
 
 

@@ -13,6 +13,14 @@ pub const CONTRACT: &str = "F4PAPORT-source-manifest-v1.txt";
 pub const HEAD: &str = "source-v1/weighted-head.f4ph";
 pub const STARTUP: &str = "source-v1/native-startup.f4bind";
 const RUNTIME_SCHEMA: &str = "F4PAPORT-source-runtime/2";
+const ARMOR_SCHEMA: &str = "F4PAPORT-source-runtime/3-armor";
+const ARMOR_ROLE: &str = "F4PAPORT-armor-catalog-v1.json";
+const ARMOR_WORN_LOCAL: &str = "source-v1/armor-worn-local13.f4wo";
+const ARMOR_PARK_BIND: &str = "source-v1/armor-park-bind-v1.json";
+const ARMOR_WORN_CATALOG: &str = "source-v1/worn-catalog-v1.tsv";
+const ARMOR_WORN_CATALOG_SHA: &str = "c231cc3448e1dd249d752e4f057679d19d61190cbb9feea265b2c49a8aca98d9";
+const ARMOR_WORN_EXTERIOR: &str = "source-v1/worn-exterior-guide-v1.tsv";
+const ARMOR_WORN_EXTERIOR_SHA: &str = "48ae7b36096b412cd54022a5fe006ba5c9b4b19a64081c480558b44d9948d2d1";
 const BODY: &str = "F4PAPORT-v2";
 const TINT: [(&str, usize, usize); 3] = [
     ("hands", 512, 37219),
@@ -227,7 +235,8 @@ fn roster() -> BTreeSet<String> {
 impl Manifest {
     fn parse(raw: &[u8], sel: &Selection) -> Result<Self, String> {
         let mut l = text(raw)?.lines();
-        if l.next() != Some(RUNTIME_SCHEMA)
+        let schema=l.next();
+        if !matches!(schema, Some(RUNTIME_SCHEMA | ARMOR_SCHEMA))
             || l.next() != Some("abi\t3")
             || l.next() != Some(format!("nonce\t{}", sel.nonce).as_str())
             || l.next() != Some("clock\t30\t2\t1\t253\t460\t580\t503")
@@ -304,7 +313,70 @@ impl Manifest {
                 },
             );
         }
-        if l.next().is_some() {
+        if schema==Some(ARMOR_SCHEMA) {
+            let h=fields(l.next().unwrap_or_default());
+            if h.len()!=4 || h[0]!="file" || h[1]!=ARMOR_ROLE || !digest(h[3],64) {
+                return Err(failure("missing exact armor catalog role"));
+            }
+            let n=count(h[2])? as u64;
+            if n>2<<20 {return Err(failure("oversized armor catalog"));}
+            files.insert(ARMOR_ROLE.into(),Entry {n,sha:h[3].into()});
+            let mut l=l.peekable();
+            if l.peek().is_some_and(|s|s.split('\t').nth(1)==Some(ARMOR_WORN_LOCAL)) {
+                let x=fields(l.next().expect("peeked Worn role"));
+                if x.len()!=4||x[0]!="file"||!digest(x[3],64) {return Err(failure("invalid Worn supplemental role"));}
+                let n=count(x[2])? as u64;
+                if n>3<<20 {return Err(failure("oversized Worn supplemental role"));}
+                files.insert(ARMOR_WORN_LOCAL.into(),Entry {n,sha:x[3].into()});
+            }
+            if l.peek().is_some_and(|s|s.split('\t').nth(1)==Some(ARMOR_PARK_BIND)) {
+                let x=fields(l.next().expect("peeked parked bind role"));
+                if x.len()!=4||x[0]!="file"||!digest(x[3],64) {return Err(failure("invalid parked bind supplemental role"));}
+                let n=count(x[2])? as u64;
+                if n==0||n>16<<10 {return Err(failure("oversized parked bind supplemental role"));}
+                files.insert(ARMOR_PARK_BIND.into(),Entry {n,sha:x[3].into()});
+            }
+            if l.peek().is_some_and(|s|s.split('\t').nth(1)==Some(ARMOR_WORN_CATALOG)) {
+                let x=fields(l.next().expect("peeked worn catalog role"));
+                if x.len()!=4 || x[0]!="file" || x[3]!=ARMOR_WORN_CATALOG_SHA {
+                    return Err(failure("invalid native worn-action catalog role"));
+                }
+                let n=count(x[2])? as u64;
+                if n!=1_248_468 { return Err(failure("native worn-action catalog length differs")); }
+                files.insert(ARMOR_WORN_CATALOG.into(),Entry {n,sha:x[3].into()});
+            }
+            if l.peek().is_some_and(|s|s.split('\t').nth(1)==Some(ARMOR_WORN_EXTERIOR)) {
+                let x=fields(l.next().expect("peeked worn exterior role"));
+                if x.len()!=4 || x[0]!="file" || x[3]!=ARMOR_WORN_EXTERIOR_SHA {
+                    return Err(failure("invalid native worn exterior guide role"));
+                }
+                let n=count(x[2])? as u64;
+                if n!=292_717 { return Err(failure("native worn exterior guide length differs")); }
+                files.insert(ARMOR_WORN_EXTERIOR.into(),Entry {n,sha:x[3].into()});
+            }
+            if files.contains_key(ARMOR_WORN_CATALOG)!=files.contains_key(ARMOR_WORN_EXTERIOR) {
+                return Err(failure("incomplete pair of native motion roles"));
+            }
+            let mut prev="";
+            let mut extra=0u64;
+            let mut roles=0;
+            for row in l {
+                let t=fields(row);
+                if t.len()!=4 || t[0]!="file" || t[1]<=prev || !digest(t[3],64) {
+                    return Err(failure("invalid, duplicate or unordered armor role"));
+                }
+                let n=count(t[2])? as u64;
+                let cap=armor_role(t[1]).ok_or_else(||failure("foreign armor payload path"))?;
+                extra=extra.checked_add(n).ok_or_else(||failure("overflowing armor input size"))?;
+                roles+=1;
+                if n>cap || extra>4u64<<30 || roles>4096 || files.contains_key(t[1]) {
+                    return Err(failure("oversize or duplicate armor asset"));
+                }
+                files.insert(t[1].into(),Entry {n,sha:t[3].into()});
+                prev=t[1];
+            }
+            if roles==0 {return Err(failure("unavailable armor asset roster"));}
+        } else if l.next().is_some() {
             return Err(failure("extra manifest role/legacy activation declaration"));
         }
         Ok(Self {
@@ -319,14 +391,22 @@ impl Manifest {
 impl Manifest {
     fn fitted_inputs(&self, cohort: &str, locate: &impl Fn(&str) -> PathBuf,
         bytes_digest: &impl Fn(&[u8]) -> String) -> Result<fitted::FittedInputs,String> {
-        fitted::FittedInputs::read(cohort, |role, cap| {
+        let mut fitted=fitted::FittedInputs::read(cohort, |role, cap| {
             let e = self.files.get(role).ok_or_else(||failure("missing fitted spawn role"))?;
             let bytes = read_small(&locate(role),cap)?;
             if bytes.len() as u64 != e.n || bytes_digest(&bytes) != e.sha {
                 return Err(failure("changed fitted spawn bytes after tree verification"));
             }
             Ok(bytes)
-        })
+        })?;
+        if let Some(role)=self.files.get(ARMOR_WORN_LOCAL) {
+            let data=read_small(&locate(ARMOR_WORN_LOCAL),3<<20)?;
+            if data.len() as u64!=role.n || bytes_digest(&data)!=role.sha {
+                return Err(failure("Worn supplemental role bytes changed"));
+            }
+            fitted.armor_worn_local13=Some(data);
+        }
+        Ok(fitted)
     }
 }
 
@@ -689,6 +769,9 @@ fn inspect_stage(
     verify_tree(&stage, &c, &hash)?;
     let locate = |k: &str| stage.join(k);
     for role in CORE {source_core_header(role,&locate(role))?;}
+    for role in c.files.keys().filter(|r| armor_role(r).is_some() && !r.ends_with(".bgsm")) {
+        source_core_header(role,&locate(role))?;
+    }
     verify_geometry(&c, &locate)?;
     verify_startup(&locate(STARTUP))?;
     verify_skin_tables(&c, &locate)?;
@@ -762,4 +845,14 @@ mod real_qa_roles {
             "Real source structure read: 21 mesh groups + 22 edge banks, 3 skin palettes, 11 PNG and 3 EGT. No manifest/HEAD/startup or package on disk."
         );
     }
+}
+
+fn armor_role(path: &str) -> Option<u64> {
+    if path.len() > 180 || !path.split('/').all(|p| !p.is_empty() && p != "." && p != ".."
+        && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')))
+    { return None; }
+    if path.starts_with("meshes/f4paport/parts/") && path.ends_with(".nif") { Some(32 << 20) }
+    else if path.starts_with("textures/f4paport/parts/") && path.ends_with(".dds") { Some(128 << 20) }
+    else if path.starts_with("materials/f4paport/parts/") && path.ends_with(".bgsm") { Some(1 << 20) }
+    else { None }
 }
